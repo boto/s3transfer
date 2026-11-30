@@ -72,6 +72,28 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
             self.s3_crt_client, self.request_serializer
         )
 
+    def _create_redirecting_s3_transfer(self, wrong_region):
+        # The serializer and default client use a region the bucket isn't
+        # in, so every transfer has to follow the redirect.
+        self.request_serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
+            self.session, client_kwargs={'region_name': wrong_region}
+        )
+        credentials_provider = self._get_crt_credentials_provider()
+        bootstrap = s3transfer.crt.create_crt_client_bootstrap()
+        self.record_subscriber = RecordingSubscriber()
+        self.osutil = OSUtils()
+        return s3transfer.crt.CRTTransferManager(
+            crt_s3_client=None,
+            crt_request_serializer=self.request_serializer,
+            crt_client_factory=lambda region=None: (
+                s3transfer.crt.create_s3_crt_client(
+                    region or wrong_region,
+                    credentials_provider,
+                    bootstrap=bootstrap,
+                )
+            ),
+        )
+
     def _get_crt_credentials_provider(self):
         botocore_credentials = self.session.get_credentials()
         wrapper = s3transfer.crt.BotocoreCRTCredentialsWrapper(
@@ -150,6 +172,25 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
 
         self.assertTrue(self.object_exists('foo.txt'))
         self._assert_subscribers_called(file_size)
+
+    def test_upload_and_download_follow_region_redirect(self):
+        wrong_region = (
+            'us-east-1' if self.region != 'us-east-1' else 'us-west-2'
+        )
+        filename = self.files.create_file('redirect.txt', 'content')
+        self.addCleanup(self.delete_object, 'redirect.txt')
+
+        with self._create_redirecting_s3_transfer(wrong_region) as transfer:
+            transfer.upload(
+                filename, self.bucket_name, 'redirect.txt'
+            ).result()
+        self.assertTrue(self.object_exists('redirect.txt'))
+
+        with self._create_redirecting_s3_transfer(wrong_region) as transfer:
+            transfer.download(
+                self.bucket_name, 'redirect.txt', self.download_path
+            ).result()
+        assert_files_equal(filename, self.download_path)
 
     def test_upload_above_multipart_chunksize(self):
         transfer = self._create_s3_transfer()

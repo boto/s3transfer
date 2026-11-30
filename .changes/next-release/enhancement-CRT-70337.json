@@ -1,0 +1,5 @@
+{
+  "type": "enhancement",
+  "category": "CRT",
+  "description": "Follow S3 bucket region redirects in CRTTransferManager when a crt_client_factory is provided, the way the classic transfer manager does."
+}

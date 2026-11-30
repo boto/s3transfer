@@ -916,27 +916,26 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         )
 
     def _create_transfer_manager(
-        self, initial_make_request, redirected_make_request=None
+        self, first_attempt, later_attempts=None, first_attempt_count=1
     ):
-        self.initial_client = mock.Mock(awscrt.s3.S3Client)
-        self.initial_client.make_request.side_effect = initial_make_request
-        self.redirected_client = mock.Mock(awscrt.s3.S3Client)
-        self.redirected_client.make_request.side_effect = (
-            redirected_make_request or self._succeed
-        )
-        self.redirected_client_factory = mock.Mock(
-            return_value=self.redirected_client
-        )
+        """Create a manager whose one CRT client fails or succeeds per call.
 
-        def create_client(region=None):
-            if region is None:
-                return self.initial_client
-            return self.redirected_client_factory(region)
+        The first ``first_attempt_count`` requests use ``first_attempt`` and
+        every later request uses ``later_attempts``, which succeeds by
+        default.
+        """
+        attempts = [first_attempt] * first_attempt_count
+        later = later_attempts or self._succeed
 
+        def make_request(**kwargs):
+            attempt = attempts.pop(0) if attempts else later
+            return attempt(**kwargs)
+
+        self.crt_client = mock.Mock(awscrt.s3.S3Client)
+        self.crt_client.make_request.side_effect = make_request
         return s3transfer.crt.CRTTransferManager(
-            crt_s3_client=None,
+            crt_s3_client=self.crt_client,
             crt_request_serializer=self.request_serializer,
-            crt_client_factory=create_client,
         )
 
     def _fail(self, error):
@@ -980,9 +979,29 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         future.result(timeout=RESULT_TIMEOUT)
         return future
 
-    def _host(self, client, call_index=0):
-        call = client.make_request.call_args_list[call_index]
-        return call.kwargs['request'].headers.get('host')
+    def _call(self, index):
+        return self.crt_client.make_request.call_args_list[index].kwargs
+
+    def _assert_sent_to_configured_region(self, call):
+        self.assertEqual(
+            call['request'].headers.get('host'),
+            f's3.{self.region}.amazonaws.com',
+        )
+        # The client's default signing config applies.
+        self.assertNotIn('signing_config', call)
+
+    def _assert_sent_to_redirected_region(self, call):
+        self.assertEqual(
+            call['request'].headers.get('host'),
+            f's3.{self.redirected_region}.amazonaws.com',
+        )
+        signing_config = call['signing_config']
+        self.assertEqual(signing_config.region, self.redirected_region)
+        self.assertEqual(
+            signing_config.algorithm, awscrt.auth.AwsSigningAlgorithm.V4
+        )
+        self.assertFalse(signing_config.use_double_uri_encode)
+        self.assertFalse(signing_config.should_normalize_uri_path)
 
     def test_upload_redirects_and_reuses_cached_region(self):
         transfer_manager = self._create_transfer_manager(
@@ -994,26 +1013,14 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         )
         future.result(timeout=RESULT_TIMEOUT)
 
-        self.assertEqual(
-            self._host(self.initial_client), f's3.{self.region}.amazonaws.com'
-        )
-        self.assertEqual(
-            self._host(self.redirected_client),
-            f's3.{self.redirected_region}.amazonaws.com',
-        )
-        self.redirected_client_factory.assert_called_once_with(
-            self.redirected_region
-        )
-        # The retry is internal to one transfer.
+        self.assertEqual(self.crt_client.make_request.call_count, 2)
+        self._assert_sent_to_configured_region(self._call(0))
+        self._assert_sent_to_redirected_region(self._call(1))
         self.assertTrue(subscriber.on_done_called)
 
-        # The next transfer goes straight to the bucket's region.
         self._upload(transfer_manager)
-        self.assertEqual(self.initial_client.make_request.call_count, 1)
-        self.assertEqual(self.redirected_client.make_request.call_count, 2)
-        self.redirected_client_factory.assert_called_once_with(
-            self.redirected_region
-        )
+        self.assertEqual(self.crt_client.make_request.call_count, 3)
+        self._assert_sent_to_redirected_region(self._call(2))
 
     def test_download_redirects_on_head_object_301(self):
         # The failure from the bug report: CRT's HeadObject gets a 301 with
@@ -1032,17 +1039,29 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         future.result(timeout=RESULT_TIMEOUT)
         transfer_manager.shutdown()
 
-        initial_call = self.initial_client.make_request.call_args.kwargs
-        retry_call = self.redirected_client.make_request.call_args.kwargs
+        self._assert_sent_to_redirected_region(self._call(1))
         # Both attempts share a temp file, so the rename handles it.
         self.assertEqual(
-            initial_call['recv_filepath'], retry_call['recv_filepath']
+            self._call(0)['recv_filepath'], self._call(1)['recv_filepath']
         )
         with open(download_path, 'rb') as f:
             self.assertEqual(f.read(), self.content)
         self.assertEqual(
             sorted(os.listdir(self.files.rootdir)), ['downloaded', 'myfile']
         )
+
+    def test_delete_redirects(self):
+        transfer_manager = self._create_transfer_manager(
+            self._fail(
+                self._create_redirect_error(
+                    self.redirected_region, operation='DeleteObject'
+                )
+            )
+        )
+        future = transfer_manager.delete(self.bucket, self.key, {}, [])
+        future.result(timeout=RESULT_TIMEOUT)
+
+        self._assert_sent_to_redirected_region(self._call(1))
 
     def test_upload_redirect_restores_stream_position(self):
         bodies = []
@@ -1071,12 +1090,9 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
             transfer_manager, extra_args={'ChecksumAlgorithm': 'sha256'}
         )
 
-        for client in (self.initial_client, self.redirected_client):
-            checksum_config = client.make_request.call_args.kwargs[
-                'checksum_config'
-            ]
+        for index in (0, 1):
             self.assertEqual(
-                checksum_config.algorithm,
+                self._call(index)['checksum_config'].algorithm,
                 awscrt.s3.S3ChecksumAlgorithm.SHA256,
             )
 
@@ -1097,9 +1113,7 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         self._upload(transfer_manager)
 
         redirect_client.head_bucket.assert_called_once_with(Bucket=self.bucket)
-        self.redirected_client_factory.assert_called_once_with(
-            self.redirected_region
-        )
+        self._assert_sent_to_redirected_region(self._call(1))
 
     def test_does_not_redirect_to_region_that_failed(self):
         transfer_manager = self._create_transfer_manager(
@@ -1108,8 +1122,18 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         with self.assertRaises(ClientError):
             self._upload(transfer_manager)
 
-        self.redirected_client_factory.assert_not_called()
-        self.assertEqual(self.initial_client.make_request.call_count, 1)
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
+
+    def test_does_not_redirect_twice(self):
+        # The retry also fails with a redirect, so the transfer gives up.
+        error = self._create_redirect_error(self.redirected_region)
+        transfer_manager = self._create_transfer_manager(
+            self._fail(error), self._fail(error)
+        )
+        with self.assertRaises(ClientError):
+            self._upload(transfer_manager)
+
+        self.assertEqual(self.crt_client.make_request.call_count, 2)
 
     def test_does_not_redirect_unrelated_error(self):
         access_denied = self._create_redirect_error(
@@ -1126,7 +1150,7 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
                 self._upload(transfer_manager)
 
         get_retry_region.assert_not_called()
-        self.redirected_client_factory.assert_not_called()
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
 
     def test_does_not_redirect_nonseekable_stream(self):
         transfer_manager = self._create_transfer_manager(
@@ -1136,7 +1160,7 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
             self._upload(
                 transfer_manager, fileobj=NonSeekableReader(self.content)
             )
-        self.redirected_client_factory.assert_not_called()
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
 
     def test_does_not_redirect_after_progress(self):
         error = self._create_redirect_error(self.redirected_region)
@@ -1149,38 +1173,30 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         transfer_manager = self._create_transfer_manager(fail_after_progress)
         with self.assertRaises(ClientError):
             self._upload(transfer_manager)
-        self.redirected_client_factory.assert_not_called()
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
 
-    def test_does_not_redirect_without_client_factory(self):
-        # Callers that pass only crt_s3_client keep the old behavior.
-        crt_client = mock.Mock(awscrt.s3.S3Client)
-        crt_client.make_request.side_effect = self._fail(
-            self._create_redirect_error(self.redirected_region)
-        )
-        transfer_manager = s3transfer.crt.CRTTransferManager(
-            crt_s3_client=crt_client,
-            crt_request_serializer=self.request_serializer,
+    def test_does_not_redirect_with_serializer_without_support(self):
+        # Serializers that don't implement the redirect methods keep the
+        # previous behavior.
+        class NoRedirectSerializer(s3transfer.crt.BaseCRTRequestSerializer):
+            def __init__(self, serializer):
+                self._serializer = serializer
+
+            def serialize_http_request(self, transfer_type, future):
+                return self._serializer.serialize_http_request(
+                    transfer_type, future
+                )
+
+            def translate_crt_exception(self, exception):
+                return self._serializer.translate_crt_exception(exception)
+
+        self.request_serializer = NoRedirectSerializer(self.request_serializer)
+        transfer_manager = self._create_transfer_manager(
+            self._fail(self._create_redirect_error(self.redirected_region))
         )
         with self.assertRaises(ClientError):
             self._upload(transfer_manager)
-        self.assertEqual(crt_client.make_request.call_count, 1)
-
-    def test_manager_without_factory_ignores_shared_region_cache(self):
-        # boto3 shares one serializer between managers. A region another
-        # manager cached must not change requests sent on crt_s3_client.
-        self.request_serializer.cache_bucket_region(
-            self.bucket, self.redirected_region
-        )
-        crt_client = mock.Mock(awscrt.s3.S3Client)
-        crt_client.make_request.side_effect = self._succeed
-        transfer_manager = s3transfer.crt.CRTTransferManager(
-            crt_s3_client=crt_client,
-            crt_request_serializer=self.request_serializer,
-        )
-        self._upload(transfer_manager)
-        self.assertEqual(
-            self._host(crt_client), f's3.{self.region}.amazonaws.com'
-        )
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
 
     def test_concurrent_redirects_discover_region_once(self):
         error = self._create_redirect_error(self.redirected_region)
@@ -1196,7 +1212,10 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
             thread.start()
             return mock.Mock(awscrt.s3.S3Request)
 
-        transfer_manager = self._create_transfer_manager(fail_when_released)
+        # Both transfers' first attempts fail once released.
+        transfer_manager = self._create_transfer_manager(
+            fail_when_released, first_attempt_count=2
+        )
         with mock.patch.object(
             self.request_serializer,
             'get_bucket_region',
@@ -1213,13 +1232,9 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
                 future.result(timeout=RESULT_TIMEOUT)
 
         self.assertEqual(get_bucket_region.call_count, 1)
-        self.assertEqual(self.redirected_client.make_request.call_count, 2)
-        # A request signed for one region fails on another region's client.
-        for call in self.redirected_client.make_request.call_args_list:
-            self.assertEqual(
-                call.kwargs['request'].headers.get('host'),
-                f's3.{self.redirected_region}.amazonaws.com',
-            )
+        self.assertEqual(self.crt_client.make_request.call_count, 4)
+        for index in (2, 3):
+            self._assert_sent_to_redirected_region(self._call(index))
 
     def test_redirect_does_not_run_on_completion_thread(self):
         retry_threads = []
@@ -1285,4 +1300,4 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
                 self._upload(transfer_manager)
             transfer_manager.shutdown()
 
-        self.redirected_client_factory.assert_not_called()
+        self.assertEqual(self.crt_client.make_request.call_count, 1)

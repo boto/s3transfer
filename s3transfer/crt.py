@@ -118,7 +118,6 @@ def create_s3_crt_client(
     part_size=8 * MB,
     use_ssl=True,
     verify=None,
-    bootstrap=None,
 ):
     """
     :type region: str
@@ -162,14 +161,10 @@ def create_s3_crt_client(
         * path/to/cert/bundle.pem - A filename of the CA cert bundle to
             use. Specify this argument if you want to use a custom CA cert
             bundle instead of the default one on your system.
-
-    :type bootstrap: Optional[awscrt.io.ClientBootstrap]
-    :param bootstrap: I/O bootstrap to share between clients, such as the
-        clients for each region a transfer manager redirects to. If not
-        set, a new bootstrap is created with ``num_threads`` threads.
     """
-    if bootstrap is None:
-        bootstrap = create_crt_client_bootstrap(num_threads)
+    event_loop_group = EventLoopGroup(num_threads)
+    host_resolver = DefaultHostResolver(event_loop_group)
+    bootstrap = ClientBootstrap(event_loop_group, host_resolver)
     tls_connection_options = None
 
     tls_mode = (
@@ -209,13 +204,6 @@ def create_s3_crt_client(
     )
 
 
-def create_crt_client_bootstrap(num_threads=None):
-    """Create the I/O bootstrap a CRT S3 client runs its event loop on."""
-    event_loop_group = EventLoopGroup(num_threads)
-    host_resolver = DefaultHostResolver(event_loop_group)
-    return ClientBootstrap(event_loop_group, host_resolver)
-
-
 def _get_crt_throughput_target_gbps(provided_throughput_target_bytes=None):
     if provided_throughput_target_bytes is None:
         target_gbps = awscrt.s3.get_recommended_throughput_target_gbps()
@@ -242,6 +230,17 @@ def _has_minimum_crt_version(minimum_version):
     except (TypeError, ValueError):
         return False
     return crt_version_tuple >= minimum_version
+
+
+def _create_region_signing_config(region):
+    # aws-c-s3 fills in the fields left unset, such as the credentials and
+    # the service name, with the client's credentials and S3 defaults.
+    return AwsSigningConfig(
+        algorithm=AwsSigningAlgorithm.V4,
+        region=region,
+        use_double_uri_encode=False,
+        should_normalize_uri_path=False,
+    )
 
 
 class CRTS3RegionRedirectPolicy:
@@ -379,19 +378,18 @@ class CRTTransferManager:
     _UNSUPPORTED_BUCKET_PATTERNS = TransferManager._UNSUPPORTED_BUCKET_PATTERNS
 
     def __init__(
-        self,
-        crt_s3_client,
-        crt_request_serializer,
-        osutil=None,
-        config=None,
-        crt_client_factory=None,
+        self, crt_s3_client, crt_request_serializer, osutil=None, config=None
     ):
         """A transfer manager interface for Amazon S3 on CRT s3 client.
 
-        :type crt_s3_client: Optional[awscrt.s3.S3Client]
+        A transfer to a bucket in another region is retried in the bucket's
+        region, the way botocore follows S3 region redirects. This needs a
+        serializer that supports redirects, such as
+        ``BotocoreCRTRequestSerializer``.
+
+        :type crt_s3_client: awscrt.s3.S3Client
         :param crt_s3_client: The CRT s3 client, handling all the
-            HTTP requests and functions under then hood. It may be ``None``
-            if ``crt_client_factory`` is provided.
+            HTTP requests and functions under then hood
 
         :type crt_request_serializer: s3transfer.crt.BaseCRTRequestSerializer
         :param crt_request_serializer: Serializer, generates unsigned crt HTTP
@@ -404,19 +402,7 @@ class CRTTransferManager:
         :type config: s3transfer.manager.TransferConfig
         :param config: The transfer configuration to be used when
             making CRT S3 client requests.
-
-        :type crt_client_factory:
-            Optional[Callable[[Optional[str]], awscrt.s3.S3Client]]
-        :param crt_client_factory: Creates a CRT s3 client for a region.
-            ``None`` selects the configured region. If provided, transfers
-            to a bucket in another region are retried in the bucket's
-            region, the way botocore follows S3 region redirects. If not
-            provided, transfers are only made with ``crt_s3_client``.
         """
-        if crt_s3_client is None and crt_client_factory is None:
-            raise ValueError(
-                'Either crt_s3_client or crt_client_factory must be provided.'
-            )
         if osutil is None:
             self._osutil = OSUtils()
         self._crt_s3_client = crt_s3_client
@@ -429,16 +415,9 @@ class CRTTransferManager:
         self._crt_exception_translator = (
             crt_request_serializer.translate_crt_exception
         )
-        self._crt_client_factory = crt_client_factory
-        self._crt_clients = {}
-        if crt_s3_client is not None:
-            self._crt_clients[None] = crt_s3_client
-        self._crt_client_lock = threading.Lock()
-        self._region_redirect_policy = None
-        if crt_client_factory is not None:
-            self._region_redirect_policy = CRTS3RegionRedirectPolicy(
-                crt_request_serializer
-            )
+        self._region_redirect_policy = CRTS3RegionRedirectPolicy(
+            crt_request_serializer
+        )
         self._future_coordinators = []
         self._semaphore = threading.Semaphore(128)  # not configurable
         # A counter to create unique id's for each transfer submitted.
@@ -567,22 +546,6 @@ class CRTTransferManager:
     def _release_semaphore(self, **kwargs):
         self._semaphore.release()
 
-    def get_crt_client(self, region=None):
-        """Return the CRT s3 client for a region, creating it if needed.
-
-        ``None`` selects the configured region.
-        """
-        with self._crt_client_lock:
-            crt_client = self._crt_clients.get(region)
-            if crt_client is None:
-                logger.debug(
-                    'Creating CRT S3 client for region %s',
-                    region if region is not None else 'default',
-                )
-                crt_client = self._crt_client_factory(region)
-                self._crt_clients[region] = crt_client
-            return crt_client
-
     def _submit_transfer(self, request_type, call_args):
         on_done_after_calls = [self._release_semaphore]
         coordinator = CRTTransferCoordinator(
@@ -622,16 +585,9 @@ class CRTTransferManager:
             def create_request(is_region_redirect):
                 if is_region_redirect and upload_stream_position is not None:
                     call_args.fileobj.seek(upload_stream_position)
-                if self._region_redirect_policy is None:
-                    # Without a factory, every request uses crt_s3_client.
-                    region_context = contextlib.nullcontext()
-                else:
-                    region_context = (
-                        self._crt_request_serializer.bucket_region(bucket)
-                    )
-                # The request is built for the yielded region, so it must be
-                # sent on that region's client.
-                with region_context as region:
+                with self._crt_request_serializer.bucket_region(
+                    bucket
+                ) as region:
                     crt_callargs = self._s3_args_creator.get_make_request_args(
                         request_type,
                         call_args,
@@ -639,9 +595,17 @@ class CRTTransferManager:
                         future,
                         on_done_after_calls,
                     )
-                return self.get_crt_client(region), crt_callargs, region
+                if region is not None and 'signing_config' not in crt_callargs:
+                    # The request is built for the bucket's region, so it
+                    # must be signed for it too. The client's region is only
+                    # its default signing region.
+                    crt_callargs['signing_config'] = (
+                        _create_region_signing_config(region)
+                    )
+                return crt_callargs, region
 
             coordinator.submit(
+                self._crt_s3_client,
                 create_request,
                 self._region_redirect_policy,
                 bucket,
@@ -831,9 +795,9 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
         self._region_cache = {}
         self._region_cache_lock = threading.Lock()
         # Region requests on this thread are being built for. It's per
-        # thread so a request can't pick up a region cached by another
-        # thread while it's being built, which would sign it for a region
-        # other than its client's.
+        # thread so a region cached by another thread can't change a
+        # request mid-build, leaving its URL and signature in different
+        # regions.
         self._region_override = threading.local()
         self._client.meta.events.register(
             'request-created.s3.*', self._capture_http_request
@@ -999,7 +963,7 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
     def bucket_region(self, bucket):
         region = self.get_cached_bucket_region(bucket)
         if region == self.get_configured_region():
-            # Use the configured region's client rather than a duplicate.
+            # Requests in the configured region need no signing override.
             region = None
         previous = getattr(self._region_override, 'value', None)
         override = None
@@ -1171,7 +1135,7 @@ class CRTTransferCoordinator:
         self._done_event = threading.Event()
         self._cancelled = False
         self._redirect_retry_started = False
-        # Set by submit() and shared by every request the transfer makes.
+        self._crt_s3_client = None
         self._request_factory = None
         self._region_redirect_policy = None
         self._bucket = None
@@ -1241,6 +1205,7 @@ class CRTTransferCoordinator:
 
     def submit(
         self,
+        crt_s3_client,
         request_factory,
         region_redirect_policy,
         bucket,
@@ -1249,16 +1214,22 @@ class CRTTransferCoordinator:
     ):
         """Make the transfer's CRT request.
 
+        :type crt_s3_client: awscrt.s3.S3Client
+        :param crt_s3_client: The client every request is made on. A
+            redirected request is signed for the bucket's region instead
+            of using another client.
+
         :type request_factory: Callable
         :param request_factory: Called with ``is_region_redirect`` and returns
-            the CRT client, the ``make_request`` kwargs, and the region the
-            request was built for (``None`` for the configured region).
+            the ``make_request`` kwargs and the region the request was built
+            for (``None`` for the configured region).
 
         :type region_redirect_policy:
             Optional[s3transfer.crt.CRTS3RegionRedirectPolicy]
         :param region_redirect_policy: Decides whether a failed request is
             retried in the bucket's region. If ``None``, it never is.
         """
+        self._crt_s3_client = crt_s3_client
         self._request_factory = request_factory
         self._region_redirect_policy = region_redirect_policy
         self._bucket = bucket
@@ -1275,7 +1246,7 @@ class CRTTransferCoordinator:
                 raise CancelledError()
             if is_region_redirect:
                 self._redirect_retry_started = True
-        crt_client, crt_callargs, request_region = self._request_factory(
+        crt_callargs, request_region = self._request_factory(
             is_region_redirect
         )
         on_done = crt_callargs['on_done']
@@ -1331,7 +1302,7 @@ class CRTTransferCoordinator:
 
         crt_callargs['on_done'] = request_done
         crt_callargs['on_progress'] = track_progress
-        s3_request = crt_client.make_request(**crt_callargs)
+        s3_request = self._crt_s3_client.make_request(**crt_callargs)
         self.set_s3_request(s3_request, is_region_redirect=is_region_redirect)
 
     def _can_redirect(self, error, is_region_redirect, bytes_transferred):
@@ -1398,9 +1369,9 @@ class CRTTransferCoordinator:
                 return
             self._completion_started = True
             completion_future = self._completion_future
-            # No more requests will be made. The factory holds the call args,
-            # including an upload's stream, and the manager keeps every
-            # coordinator until it shuts down.
+            # No more requests will be made. The request factory holds the
+            # call args, including an upload's stream, and the manager keeps
+            # every coordinator until it shuts down.
             self._request_factory = None
         if error is None:
             completion_future.set_result(None)

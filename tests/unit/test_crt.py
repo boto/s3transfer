@@ -302,7 +302,7 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
 
     def test_bucket_region_keeps_region_it_yielded(self):
         # A region cached while a request is built must not change it, or
-        # the request is signed for a region its client doesn't use.
+        # its URL and signature end up in different regions.
         with self.request_serializer.bucket_region(self.bucket) as region:
             self.request_serializer.cache_bucket_region(
                 self.bucket, 'eu-central-1'
@@ -316,53 +316,56 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
             self.request_serializer.get_configured_region(), self.region
         )
 
-    def test_is_redirect_error_for_permanent_redirect(self):
-        error = self._create_redirect_error(operation_name='PutObject')
-        self.assertTrue(
-            self.request_serializer.is_redirect_error('put_object', error)
-        )
-
-    def test_is_redirect_error_for_head_object_301(self):
-        error = self._create_redirect_error(
-            body=b'', operation_name='HeadObject', region='eu-central-1'
-        )
-        self.assertTrue(
-            self.request_serializer.is_redirect_error('get_object', error)
-        )
-
-    def test_is_redirect_error_for_wrong_signing_region(self):
-        body = (
+    def test_is_redirect_error(self):
+        wrong_signing_region = (
             b'<Error><Code>AuthorizationHeaderMalformed</Code>'
             b'<Region>eu-central-1</Region></Error>'
         )
-        error = self._create_redirect_error(
-            status_code=400, body=body, operation_name='PutObject'
-        )
-        self.assertTrue(
-            self.request_serializer.is_redirect_error('put_object', error)
-        )
-        self.assertEqual(
-            self.request_serializer.get_bucket_region(
-                self.bucket, 'put_object', error
+        cases = [
+            ('permanent redirect', True, {'operation_name': 'PutObject'}),
+            (
+                'head object 301 with no body',
+                True,
+                {
+                    'body': b'',
+                    'operation_name': 'HeadObject',
+                    'region': 'eu-central-1',
+                },
             ),
-            'eu-central-1',
-        )
-
-    def test_is_not_redirect_error_for_access_denied(self):
-        error = self._create_redirect_error(
-            status_code=403,
-            body=b'<Error><Code>AccessDenied</Code></Error>',
-            operation_name='PutObject',
-        )
-        self.assertFalse(
-            self.request_serializer.is_redirect_error('put_object', error)
-        )
-
-    def test_is_not_redirect_error_for_non_response_error(self):
-        error = awscrt.exceptions.from_code(0)
-        self.assertFalse(
-            self.request_serializer.is_redirect_error('put_object', error)
-        )
+            (
+                'wrong signing region',
+                True,
+                {
+                    'status_code': 400,
+                    'body': wrong_signing_region,
+                    'operation_name': 'PutObject',
+                },
+            ),
+            (
+                'access denied',
+                False,
+                {
+                    'status_code': 403,
+                    'body': b'<Error><Code>AccessDenied</Code></Error>',
+                    'operation_name': 'PutObject',
+                },
+            ),
+        ]
+        for name, expected, error_kwargs in cases:
+            with self.subTest(name):
+                error = self._create_redirect_error(**error_kwargs)
+                self.assertIs(
+                    self.request_serializer.is_redirect_error(
+                        'put_object', error
+                    ),
+                    expected,
+                )
+        with self.subTest('not an S3 response error'):
+            self.assertFalse(
+                self.request_serializer.is_redirect_error(
+                    'put_object', awscrt.exceptions.from_code(0)
+                )
+            )
 
     def test_is_redirect_error_does_not_make_requests(self):
         serializer, redirect_client, client_factory = (
@@ -381,6 +384,21 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
         region = serializer.get_bucket_region(self.bucket, 'get_object', error)
         self.assertEqual(region, 'eu-central-1')
         client_factory.assert_not_called()
+
+    def test_get_bucket_region_from_error_body(self):
+        body = (
+            b'<Error><Code>AuthorizationHeaderMalformed</Code>'
+            b'<Region>eu-central-1</Region></Error>'
+        )
+        error = self._create_redirect_error(
+            status_code=400, body=body, operation_name='PutObject'
+        )
+        self.assertEqual(
+            self.request_serializer.get_bucket_region(
+                self.bucket, 'put_object', error
+            ),
+            'eu-central-1',
+        )
 
     def test_get_bucket_region_falls_back_to_head_bucket(self):
         serializer, redirect_client, client_factory = (
@@ -679,14 +697,21 @@ class TestCRTS3RegionRedirectPolicy:
         assert self.get_retry_region() is None
         self.serializer.cache_bucket_region.assert_not_called()
 
-    def test_returns_none_for_configured_region(self):
-        self.serializer.get_bucket_region.return_value = 'us-west-2'
-        assert self.get_retry_region() is None
+    @pytest.mark.parametrize(
+        'found_region,request_region',
+        [
+            # The request used the configured region.
+            ('us-west-2', None),
+            # The request was already redirected to this region.
+            ('eu-west-1', 'eu-west-1'),
+        ],
+    )
+    def test_returns_none_for_region_that_failed(
+        self, found_region, request_region
+    ):
+        self.serializer.get_bucket_region.return_value = found_region
+        assert self.get_retry_region(request_region=request_region) is None
         self.serializer.cache_bucket_region.assert_not_called()
-
-    def test_returns_none_for_region_request_failed_in(self):
-        self.serializer.get_bucket_region.return_value = 'eu-west-1'
-        assert self.get_retry_region(request_region='eu-west-1') is None
 
     def test_reuses_region_found_by_another_transfer(self):
         self.serializer.get_cached_bucket_region.return_value = 'eu-west-1'
@@ -719,7 +744,6 @@ class TestCRTS3RegionRedirectPolicy:
     )
     def test_not_candidate(self, overrides):
         assert not self.is_candidate(**overrides)
-        # Parsing the error is skipped when the transfer can't redirect.
         self.serializer.is_redirect_error.assert_not_called()
 
     def test_not_candidate_when_error_is_not_redirect(self):
@@ -732,25 +756,16 @@ class TestCRTS3RegionRedirectPolicy:
 
 
 @requires_crt_pytest
-class TestCRTTransferManagerClients:
-    def test_requires_client_or_factory(self):
-        with pytest.raises(ValueError):
-            s3transfer.crt.CRTTransferManager(
-                None, mock.Mock(s3transfer.crt.BaseCRTRequestSerializer)
-            )
-
-    def test_get_crt_client_caches_per_region(self):
-        initial_client = mock.Mock()
-        factory = mock.Mock(side_effect=lambda region: mock.Mock())
-        transfer_manager = s3transfer.crt.CRTTransferManager(
-            initial_client,
-            mock.Mock(s3transfer.crt.BaseCRTRequestSerializer),
-            crt_client_factory=factory,
+class TestCreateRegionSigningConfig:
+    def test_signs_for_region_with_client_credentials(self):
+        signing_config = s3transfer.crt._create_region_signing_config(
+            'eu-central-1'
         )
-        assert transfer_manager.get_crt_client() is initial_client
-        client = transfer_manager.get_crt_client('eu-central-1')
-        assert transfer_manager.get_crt_client('eu-central-1') is client
-        factory.assert_called_once_with('eu-central-1')
+        assert signing_config.region == 'eu-central-1'
+        assert signing_config.algorithm == awscrt.auth.AwsSigningAlgorithm.V4
+        # botocore already encoded the URI for S3.
+        assert signing_config.use_double_uri_encode is False
+        assert signing_config.should_normalize_uri_path is False
 
 
 @requires_crt()
@@ -799,15 +814,6 @@ class TestCreateS3CRTClient:
     def test_always_enables_s3express(self, mock_s3_crt_client):
         s3transfer.crt.create_s3_crt_client('us-west-2')
         assert mock_s3_crt_client.call_args[1]['enable_s3express'] is True
-
-    def test_uses_provided_bootstrap(self, mock_s3_crt_client):
-        bootstrap = mock.Mock()
-        with mock.patch('s3transfer.crt.ClientBootstrap') as mock_bootstrap:
-            s3transfer.crt.create_s3_crt_client(
-                'us-west-2', bootstrap=bootstrap
-            )
-        mock_bootstrap.assert_not_called()
-        assert mock_s3_crt_client.call_args[1]['bootstrap'] is bootstrap
 
     def test_empty_verify_value_raises(self, mock_s3_crt_client):
         with pytest.raises(InvalidConfigError):

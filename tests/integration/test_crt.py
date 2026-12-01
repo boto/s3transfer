@@ -59,12 +59,14 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
         self.s3_key = 's3key.txt'
         self.download_path = os.path.join(self.files.rootdir, 'download.txt')
 
-    def _create_s3_transfer(self):
+    def _create_s3_transfer(self, region=None):
+        if region is None:
+            region = self.region
         self.request_serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
-            self.session, client_kwargs={'region_name': self.region}
+            self.session, client_kwargs={'region_name': region}
         )
         self.s3_crt_client = s3transfer.crt.create_s3_crt_client(
-            self.region, self._get_crt_credentials_provider()
+            region, self._get_crt_credentials_provider()
         )
         self.record_subscriber = RecordingSubscriber()
         self.osutil = OSUtils()
@@ -150,6 +152,30 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
 
         self.assertTrue(self.object_exists('foo.txt'))
         self._assert_subscribers_called(file_size)
+
+    def test_upload_and_download_follow_region_redirect(self):
+        # The client is set up for a region the bucket isn't in.
+        wrong_region = (
+            'us-east-1' if self.region != 'us-east-1' else 'us-west-2'
+        )
+        filename = self.files.create_file('redirect.txt', 'content')
+        self.addCleanup(self.delete_object, 'redirect.txt')
+
+        with self._create_s3_transfer(region=wrong_region) as transfer:
+            transfer.upload(
+                filename, self.bucket_name, 'redirect.txt'
+            ).result()
+        self.assertTrue(self.object_exists('redirect.txt'))
+        self.assertEqual(
+            self.request_serializer.get_cached_bucket_region(self.bucket_name),
+            self.region,
+        )
+
+        with self._create_s3_transfer(region=wrong_region) as transfer:
+            transfer.download(
+                self.bucket_name, 'redirect.txt', self.download_path
+            ).result()
+        assert_files_equal(filename, self.download_path)
 
     def test_upload_above_multipart_chunksize(self):
         transfer = self._create_s3_transfer()

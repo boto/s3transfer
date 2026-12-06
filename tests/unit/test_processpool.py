@@ -19,7 +19,11 @@ from io import BytesIO
 
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import (
+    ClientError,
+    FlexibleChecksumError,
+    ReadTimeoutError,
+)
 
 from s3transfer.constants import PROCESS_USER_AGENT
 from s3transfer.exceptions import CancelledError, RetriesExceededError
@@ -633,6 +637,21 @@ class TestGetObjectWorker(StubbedClientTest):
         self.add_stubbed_get_object_response(
             body=StreamWithError(
                 self.stream, ReadTimeoutError(endpoint_url='')
+            )
+        )
+        self.add_stubbed_get_object_response()
+
+        self.worker.run()
+        self.stubber.assert_no_pending_responses()
+        self.assert_contents(self.temp_filename, self.remote_contents)
+
+    def test_run_does_retries_for_get_object_flexible_checksum_error(self):
+        self.add_get_object_job()
+        self.add_shutdown()
+        self.add_stubbed_get_object_response(
+            body=StreamWithError(
+                self.stream,
+                FlexibleChecksumError(error_msg='checksum mismatch'),
             )
         )
         self.add_stubbed_get_object_response()

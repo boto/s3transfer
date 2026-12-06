@@ -19,7 +19,7 @@ import time
 from io import BytesIO
 
 from botocore.client import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, FlexibleChecksumError
 
 from s3transfer.compat import SOCKET_ERROR
 from s3transfer.exceptions import (
@@ -242,6 +242,26 @@ class BaseDownloadTest(BaseGeneralInterfaceTest):
 
         # The retry should have been consumed and the process should have
         # continued using the successful responses.
+        self.stubber.assert_no_pending_responses()
+        with open(self.filename, 'rb') as f:
+            self.assertEqual(self.content, f.read())
+
+    def test_retries_on_flexible_checksum_error(self):
+        self.add_head_object_response()
+        self.stubber.add_response(
+            method='get_object',
+            service_response={
+                'Body': StreamWithError(
+                    copy.deepcopy(self.stream),
+                    FlexibleChecksumError(error_msg='checksum mismatch'),
+                )
+            },
+        )
+        self.add_successful_get_object_responses()
+
+        future = self.manager.download(**self.create_call_kwargs())
+        future.result()
+
         self.stubber.assert_no_pending_responses()
         with open(self.filename, 'rb') as f:
             self.assertEqual(self.content, f.read())

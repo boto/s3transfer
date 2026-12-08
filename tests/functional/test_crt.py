@@ -17,6 +17,7 @@ import threading
 import time
 from concurrent.futures import Future
 
+from botocore.credentials import CredentialResolver
 from botocore.exceptions import ClientError
 from botocore.session import Session
 
@@ -1096,24 +1097,71 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
                 awscrt.s3.S3ChecksumAlgorithm.SHA256,
             )
 
-    def test_redirect_uses_head_bucket_when_error_has_no_region(self):
-        redirect_client = mock.Mock()
-        redirect_client.head_bucket.return_value = {
-            'ResponseMetadata': {
-                'HTTPHeaders': {'x-amz-bucket-region': self.redirected_region}
-            }
-        }
-        self.request_serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
-            self.session,
-            region_redirect_client_factory=lambda: redirect_client,
-        )
+    def _head_bucket(self, headers=None, error=None):
+        def make_request(**kwargs):
+            if headers is not None:
+                kwargs['on_headers'](status_code=200, headers=headers)
+            s3_request = mock.Mock(awscrt.s3.S3Request)
+            s3_request.finished_future = Future()
+            if error is None:
+                s3_request.finished_future.set_result(None)
+            else:
+                s3_request.finished_future.set_exception(error)
+            return s3_request
+
+        return make_request
+
+    def _redirect_with_head_bucket(self, head_bucket):
+        # The first attempt's error has no region, so HeadBucket is next.
         transfer_manager = self._create_transfer_manager(
             self._fail(self._create_redirect_error(region=None))
         )
+        transfer_attempts = self.crt_client.make_request.side_effect
+
+        def make_request(**kwargs):
+            if kwargs.get('operation_name') == 'HeadBucket':
+                return head_bucket(**kwargs)
+            return transfer_attempts(**kwargs)
+
+        self.crt_client.make_request.side_effect = make_request
         self._upload(transfer_manager)
 
-        redirect_client.head_bucket.assert_called_once_with(Bucket=self.bucket)
-        self._assert_sent_to_redirected_region(self._call(1))
+    def test_redirect_uses_head_bucket_on_crt_client(self):
+        # With no credentials in the serializer's session, HeadBucket only
+        # works if the CRT client signs it.
+        no_credentials = Session()
+        no_credentials.set_config_variable('region', self.region)
+        no_credentials.register_component(
+            'credential_provider', CredentialResolver(providers=[])
+        )
+        self.request_serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
+            no_credentials
+        )
+        with mock.patch('botocore.endpoint.Endpoint._send') as botocore_send:
+            self._redirect_with_head_bucket(
+                self._head_bucket(
+                    headers=[('x-amz-bucket-region', self.redirected_region)]
+                )
+            )
+
+        botocore_send.assert_not_called()
+        head_bucket = self._call(1)
+        self.assertEqual(head_bucket['type'], awscrt.s3.S3RequestType.DEFAULT)
+        self.assertEqual(head_bucket['request'].method, 'HEAD')
+        self.assertIsNone(head_bucket['request'].headers.get('Authorization'))
+        self.assertNotIn('signing_config', head_bucket)
+        self._assert_sent_to_redirected_region(self._call(2))
+
+    def test_redirect_reads_region_from_head_bucket_error(self):
+        # HeadBucket in the wrong region fails too, but still has the header.
+        self._redirect_with_head_bucket(
+            self._head_bucket(
+                error=self._create_redirect_error(
+                    self.redirected_region, body=b'', operation='HeadBucket'
+                )
+            )
+        )
+        self._assert_sent_to_redirected_region(self._call(2))
 
     def test_does_not_redirect_to_region_that_failed(self):
         transfer_manager = self._create_transfer_manager(
@@ -1197,6 +1245,50 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         with self.assertRaises(ClientError):
             self._upload(transfer_manager)
         self.assertEqual(self.crt_client.make_request.call_count, 1)
+
+    def test_rename_failure_reaches_thread_waiting_in_result(self):
+        waiting = threading.Event()
+        callbacks = {}
+
+        def wait_to_finish(**kwargs):
+            self.files.create_file(
+                kwargs['recv_filepath'], self.content, mode='wb'
+            )
+            callbacks['on_done'] = kwargs['on_done']
+            return mock.Mock(awscrt.s3.S3Request)
+
+        transfer_manager = self._create_transfer_manager(wait_to_finish)
+        transfer_manager._osutil.rename_file = mock.Mock(
+            side_effect=OSError('rename failed')
+        )
+        future = transfer_manager.download(
+            self.bucket, self.key, self.files.full_path('downloaded'), {}, []
+        )
+        completion_future = future._coordinator._completion_future
+        wait_for_result = completion_future.result
+
+        def record_waiting(timeout=None):
+            waiting.set()
+            return wait_for_result(timeout)
+
+        completion_future.result = record_waiting
+        outcome = []
+
+        def wait_in_result():
+            try:
+                future.result(timeout=RESULT_TIMEOUT)
+                outcome.append('success')
+            except Exception as e:
+                outcome.append(e)
+
+        waiter = threading.Thread(target=wait_in_result)
+        waiter.start()
+        self.assertTrue(waiting.wait(RESULT_TIMEOUT))
+        callbacks['on_done'](error=None)
+        waiter.join(RESULT_TIMEOUT)
+
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], OSError)
 
     def test_concurrent_redirects_discover_region_once(self):
         error = self._create_redirect_error(self.redirected_region)

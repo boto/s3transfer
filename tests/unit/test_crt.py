@@ -245,15 +245,6 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
             operation_name=operation_name,
         )
 
-    def _create_serializer_with_redirect_client(self):
-        redirect_client = mock.Mock()
-        client_factory = mock.Mock(return_value=redirect_client)
-        serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
-            self.session,
-            region_redirect_client_factory=client_factory,
-        )
-        return serializer, redirect_client, client_factory
-
     def _serialize_get_object(self):
         callargs = CallArgs(
             bucket=self.bucket,
@@ -367,23 +358,14 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
                 )
             )
 
-    def test_is_redirect_error_does_not_make_requests(self):
-        serializer, redirect_client, client_factory = (
-            self._create_serializer_with_redirect_client()
-        )
-        error = self._create_redirect_error(operation_name='PutObject')
-        self.assertTrue(serializer.is_redirect_error('put_object', error))
-        client_factory.assert_not_called()
-        redirect_client.head_bucket.assert_not_called()
-
     def test_get_bucket_region_from_header(self):
-        serializer, redirect_client, client_factory = (
-            self._create_serializer_with_redirect_client()
-        )
         error = self._create_redirect_error(body=None, region='eu-central-1')
-        region = serializer.get_bucket_region(self.bucket, 'get_object', error)
-        self.assertEqual(region, 'eu-central-1')
-        client_factory.assert_not_called()
+        self.assertEqual(
+            self.request_serializer.get_bucket_region(
+                self.bucket, 'get_object', error
+            ),
+            'eu-central-1',
+        )
 
     def test_get_bucket_region_from_error_body(self):
         body = (
@@ -400,41 +382,23 @@ class TestBotocoreCRTRequestSerializer(unittest.TestCase):
             'eu-central-1',
         )
 
-    def test_get_bucket_region_falls_back_to_head_bucket(self):
-        serializer, redirect_client, client_factory = (
-            self._create_serializer_with_redirect_client()
-        )
-        redirect_client.head_bucket.return_value = {
-            'ResponseMetadata': {
-                'HTTPHeaders': {'x-amz-bucket-region': 'eu-central-1'}
-            }
-        }
-        error = self._create_redirect_error(operation_name='DeleteObject')
-        region = serializer.get_bucket_region(
-            self.bucket, 'delete_object', error
-        )
-        self.assertEqual(region, 'eu-central-1')
-        client_factory.assert_called_once_with()
-        redirect_client.head_bucket.assert_called_once_with(Bucket=self.bucket)
-
-    def test_get_bucket_region_from_head_bucket_error(self):
-        serializer, redirect_client, _ = (
-            self._create_serializer_with_redirect_client()
-        )
-        redirect_client.head_bucket.side_effect = ClientError(
-            {
-                'Error': {'Code': '301'},
-                'ResponseMetadata': {
-                    'HTTPHeaders': {'x-amz-bucket-region': 'eu-central-1'}
-                },
-            },
-            'HeadBucket',
-        )
+    def test_get_bucket_region_is_none_when_error_has_no_region(self):
         error = self._create_redirect_error(operation_name='PutObject')
-        self.assertEqual(
-            serializer.get_bucket_region(self.bucket, 'put_object', error),
-            'eu-central-1',
+        self.assertIsNone(
+            self.request_serializer.get_bucket_region(
+                self.bucket, 'put_object', error
+            )
         )
+
+    def test_serialize_head_bucket_request(self):
+        crt_request = self.request_serializer.serialize_head_bucket_request(
+            self.bucket
+        )
+        self.assertEqual(crt_request.method, 'HEAD')
+        self.assertEqual(crt_request.headers.get('host'), self.expected_host)
+        self.assertEqual(crt_request.path, f'/{self.bucket}')
+        # The CRT client signs it.
+        self.assertIsNone(crt_request.headers.get('Authorization'))
 
     def test_get_bucket_region_rejects_invalid_region(self):
         error = self._create_redirect_error(region='invalid region!')
@@ -478,6 +442,7 @@ class TestBaseCRTRequestSerializer:
             serializer.get_bucket_region('bucket', 'put_object', Exception())
             is None
         )
+        assert serializer.serialize_head_bucket_request('bucket') is None
 
 
 @requires_crt_pytest
@@ -684,6 +649,30 @@ class TestCRTS3RegionRedirectPolicy:
         self.serializer.cache_bucket_region.assert_called_once_with(
             self.bucket, 'eu-central-1'
         )
+
+    def test_falls_back_to_head_bucket_when_error_has_no_region(self):
+        self.serializer.get_bucket_region.return_value = None
+        head_bucket_region = mock.Mock(return_value='eu-central-1')
+        policy = s3transfer.crt.CRTS3RegionRedirectPolicy(
+            self.serializer, head_bucket_region=head_bucket_region
+        )
+        assert (
+            policy.get_retry_region(self.bucket, 'put_object', self.error)
+            == 'eu-central-1'
+        )
+        head_bucket_region.assert_called_once_with(self.bucket)
+
+    def test_returns_none_when_head_bucket_fails(self):
+        self.serializer.get_bucket_region.return_value = None
+        policy = s3transfer.crt.CRTS3RegionRedirectPolicy(
+            self.serializer,
+            head_bucket_region=mock.Mock(side_effect=RuntimeError()),
+        )
+        assert (
+            policy.get_retry_region(self.bucket, 'put_object', self.error)
+            is None
+        )
+        self.serializer.cache_bucket_region.assert_not_called()
 
     def test_returns_none_when_region_not_found(self):
         self.serializer.get_bucket_region.return_value = None

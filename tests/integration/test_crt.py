@@ -15,6 +15,8 @@ import io
 import os
 from uuid import uuid4
 
+import botocore.session
+from botocore.credentials import CredentialResolver
 from botocore.exceptions import ClientError
 
 from s3transfer.subscribers import BaseSubscriber
@@ -24,6 +26,7 @@ from tests import (
     NonSeekableReader,
     NonSeekableWriter,
     assert_files_equal,
+    mock,
     requires_crt,
 )
 from tests.integration import BaseTransferManagerIntegTest
@@ -59,11 +62,12 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
         self.s3_key = 's3key.txt'
         self.download_path = os.path.join(self.files.rootdir, 'download.txt')
 
-    def _create_s3_transfer(self, region=None):
+    def _create_s3_transfer(self, region=None, serializer_session=None):
         if region is None:
             region = self.region
         self.request_serializer = s3transfer.crt.BotocoreCRTRequestSerializer(
-            self.session, client_kwargs={'region_name': region}
+            serializer_session or self.session,
+            client_kwargs={'region_name': region},
         )
         self.s3_crt_client = s3transfer.crt.create_s3_crt_client(
             region, self._get_crt_credentials_provider()
@@ -176,6 +180,36 @@ class TestCRTS3Transfers(BaseTransferManagerIntegTest):
                 self.bucket_name, 'redirect.txt', self.download_path
             ).result()
         assert_files_equal(filename, self.download_path)
+
+    def test_redirect_falls_back_to_head_bucket(self):
+        # Hide the region in the error so HeadBucket has to find it. With no
+        # credentials in the serializer's session, HeadBucket only works if
+        # the CRT client signs it.
+        wrong_region = (
+            'us-east-1' if self.region != 'us-east-1' else 'us-west-2'
+        )
+        filename = self.files.create_file('head-bucket.txt', 'content')
+        self.addCleanup(self.delete_object, 'head-bucket.txt')
+        no_credentials = botocore.session.get_session()
+        no_credentials.register_component(
+            'credential_provider', CredentialResolver(providers=[])
+        )
+
+        transfer = self._create_s3_transfer(
+            region=wrong_region, serializer_session=no_credentials
+        )
+        with mock.patch.object(
+            self.request_serializer, 'get_bucket_region', return_value=None
+        ):
+            with transfer:
+                transfer.upload(
+                    filename, self.bucket_name, 'head-bucket.txt'
+                ).result()
+        self.assertTrue(self.object_exists('head-bucket.txt'))
+        self.assertEqual(
+            self.request_serializer.get_cached_bucket_region(self.bucket_name),
+            self.region,
+        )
 
     def test_upload_above_multipart_chunksize(self):
         transfer = self._create_s3_transfer()

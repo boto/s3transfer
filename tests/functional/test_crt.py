@@ -788,7 +788,7 @@ class TestCRTTransferManager(unittest.TestCase):
 
         with self.assertRaises(NoCredentialsError) as context:
             future.result()
-        self.assertIs(context.exception, error)
+        self.assertEqual(str(context.exception), str(error))
         self.assertIs(context.exception.__cause__, crt_error)
 
     def test_credentials_rejected_by_s3_are_invalidated(self):

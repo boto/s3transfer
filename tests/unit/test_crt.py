@@ -529,7 +529,48 @@ class TestBotocoreCRTCredentialsWrapper:
         with pytest.raises(NoCredentialsError):
             wrapper()
 
-        assert wrapper.error_since(sequence) is error
+        saved = wrapper.error_since(sequence)
+        assert isinstance(saved, NoCredentialsError)
+        assert str(saved) == str(error)
+
+    def test_saved_error_keeps_error_details(self):
+        error = ClientError(
+            {'Error': {'Code': 'AccessDenied', 'Message': 'denied'}},
+            'AssumeRole',
+        )
+        mock_credentials = mock.Mock(Credentials)
+        mock_credentials.get_frozen_credentials.side_effect = error
+        wrapper = s3transfer.crt.BotocoreCRTCredentialsWrapper(
+            mock_credentials
+        )
+        sequence = wrapper.current_sequence()
+
+        with pytest.raises(ClientError):
+            wrapper()
+
+        saved = wrapper.error_since(sequence)
+        assert type(saved) is ClientError
+        assert saved.response == error.response
+        assert saved.operation_name == 'AssumeRole'
+
+    def test_saved_error_does_not_keep_traceback(self):
+        error = NoCredentialsError()
+        mock_credentials = mock.Mock(Credentials)
+        mock_credentials.get_frozen_credentials.side_effect = error
+        wrapper = s3transfer.crt.BotocoreCRTCredentialsWrapper(
+            mock_credentials
+        )
+        sequence = wrapper.current_sequence()
+
+        with pytest.raises(NoCredentialsError) as excinfo:
+            wrapper()
+
+        # The original error is raised unchanged to the CRT.
+        assert excinfo.value is error
+        assert error.__traceback__ is not None
+        saved = wrapper.error_since(sequence)
+        assert saved is not error
+        assert saved.__traceback__ is None
 
     def test_ignores_error_raised_before_sequence(self):
         mock_credentials = mock.Mock(Credentials)
@@ -668,6 +709,60 @@ class TestCRTTransferCoordinatorCredentials:
         crt_error = self._delegate_failure()
 
         with pytest.raises(NoCredentialsError) as excinfo:
+            coordinator.handle_exception(crt_error)
+
+        assert str(excinfo.value) == str(error)
+        assert excinfo.value.__cause__ is crt_error
+
+    def test_each_transfer_raises_its_own_credentials_error(
+        self, wrapper, mock_credentials
+    ):
+        first = s3transfer.crt.CRTTransferCoordinator(
+            credentials_wrapper=wrapper
+        )
+        second = s3transfer.crt.CRTTransferCoordinator(
+            credentials_wrapper=wrapper
+        )
+        mock_credentials.get_frozen_credentials.side_effect = (
+            NoCredentialsError()
+        )
+        sequence = wrapper.current_sequence()
+        with pytest.raises(NoCredentialsError):
+            wrapper()
+        first_crt_error = self._delegate_failure()
+        second_crt_error = self._delegate_failure()
+
+        with pytest.raises(NoCredentialsError) as first_excinfo:
+            first.handle_exception(first_crt_error)
+        with pytest.raises(NoCredentialsError) as second_excinfo:
+            second.handle_exception(second_crt_error)
+
+        assert first_excinfo.value is not second_excinfo.value
+        assert first_excinfo.value.__cause__ is first_crt_error
+        assert second_excinfo.value.__cause__ is second_crt_error
+        # Raising the copies doesn't modify the saved exception.
+        saved = wrapper.error_since(sequence)
+        assert saved.__traceback__ is None
+        assert saved.__cause__ is None
+
+    def test_raises_credentials_error_that_cannot_be_copied(
+        self, wrapper, mock_credentials
+    ):
+        class UncopyableError(Exception):
+            def __init__(self, message, detail):
+                super().__init__(message)
+                self.detail = detail
+
+        coordinator = s3transfer.crt.CRTTransferCoordinator(
+            credentials_wrapper=wrapper
+        )
+        error = UncopyableError('message', 'detail')
+        mock_credentials.get_frozen_credentials.side_effect = error
+        with pytest.raises(UncopyableError):
+            wrapper()
+        crt_error = self._delegate_failure()
+
+        with pytest.raises(UncopyableError) as excinfo:
             coordinator.handle_exception(crt_error)
 
         assert excinfo.value is error

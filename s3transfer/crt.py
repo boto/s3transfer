@@ -11,6 +11,7 @@
 # ANY KIND, either express or implied. See the License for the specific
 # language governing permissions and limitations under the License.
 import contextlib
+import copy
 import logging
 import re
 import threading
@@ -86,13 +87,21 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+CRT_S3_PROCESS_LOCK = None
+
 # The error CRT uses to fail a request when credential resolution
 # raises an exception.
 _CRT_CREDENTIALS_DELEGATE_FAILURE = (
     'AWS_AUTH_CREDENTIALS_PROVIDER_DELEGATE_FAILURE'
 )
 
-CRT_S3_PROCESS_LOCK = None
+
+def _copy_exception(error):
+    # Fall back to the original exception if it can't be copied.
+    try:
+        return copy.copy(error)
+    except Exception:
+        return error
 
 
 def acquire_crt_s3_process_lock(name):
@@ -1147,11 +1156,12 @@ class BotocoreCRTCredentialsWrapper:
         except Exception as e:
             # The CRT fails the request with
             # AWS_AUTH_CREDENTIALS_PROVIDER_DELEGATE_FAILURE instead of
-            # propagating the original exception. Save it so the transfer can
-            # raise it.
+            # propagating the original exception. Save a copy so the transfer
+            # can raise it without retaining the original traceback.
+            error = _copy_exception(e)
             with self._lock:
                 self._sequence += 1
-                self._last_error = (self._sequence, e)
+                self._last_error = (self._sequence, error)
             raise
         with self._lock:
             self._sequence += 1
@@ -1286,7 +1296,9 @@ class CRTTransferCoordinator:
     def handle_exception(self, exc):
         credentials_error = self._get_credentials_error(exc)
         if credentials_error is not None:
-            raise credentials_error from exc
+            # Concurrent transfers can share the saved exception. Copy it
+            # before raising to avoid modifying its traceback and cause.
+            raise _copy_exception(credentials_error) from exc
         translated_exc = None
         if self._exception_translator:
             try:

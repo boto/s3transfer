@@ -1299,8 +1299,8 @@ class CRTTransferCoordinator:
                 # This runs on a CRT completion thread. Finding the region
                 # and building the retry can block, which would stall every
                 # transfer sharing the event loop.
-                self._dispatch_redirect(redirect_and_finish, error, kwargs)
-                return
+                if self._dispatch_redirect(redirect_and_finish, error, kwargs):
+                    return
             finish(error, kwargs)
 
         crt_callargs['on_done'] = request_done
@@ -1333,8 +1333,7 @@ class CRTTransferCoordinator:
     def _dispatch_redirect(self, fn, *args):
         """Run a region redirect off the CRT completion thread.
 
-        A transfer redirects at most once and only after it fails, so these
-        threads are few and short lived.
+        Returns whether it started.
         """
 
         def run():
@@ -1344,12 +1343,13 @@ class CRTTransferCoordinator:
         try:
             threading.Thread(target=run, name='crt-s3-region-redirect').start()
         except RuntimeError as thread_error:
-            # Blocking this thread is better than stranding the transfer.
+            # Running it inline could deadlock this CRT thread.
             logger.debug(
-                'Unable to hand off S3 region redirect, handling it inline.',
+                'Unable to start S3 region redirect, not redirecting.',
                 exc_info=thread_error,
             )
-            run()
+            return False
+        return True
 
     def set_s3_request(self, s3_request, is_region_redirect=False):
         """Make a CRT request the one the transfer acts on."""

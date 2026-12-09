@@ -1346,6 +1346,25 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         self.assertEqual(len(retry_threads), 1)
         self.assertNotEqual(retry_threads[0], self.completion_threads[0])
 
+    def test_fails_with_original_error_when_redirect_thread_cannot_start(
+        self,
+    ):
+        transfer_manager = self._create_transfer_manager(
+            self._fail(self._create_redirect_error(region=None))
+        )
+        with mock.patch(
+            's3transfer.crt.threading.Thread.start',
+            side_effect=RuntimeError("can't start new thread"),
+        ):
+            with self.assertRaises(ClientError) as context:
+                self._upload(transfer_manager)
+
+        self.assertEqual(
+            context.exception.response['Error']['Code'], 'PermanentRedirect'
+        )
+        # Neither HeadBucket nor a retry is sent.
+        self.assertEqual(self.crt_client.make_request.call_count, 1)
+
     def test_cancel_reaches_retry_started_before_original_returned(self):
         original_request = mock.Mock(awscrt.s3.S3Request)
         retry_request = mock.Mock(awscrt.s3.S3Request)

@@ -10,10 +10,12 @@
 # distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF
 # ANY KIND, either express or implied. See the License for the specific
 # language governing permissions and limitations under the License.
+import contextlib
 import logging
 import re
 import threading
 from collections import namedtuple
+from concurrent.futures import CancelledError, Future
 from io import BytesIO
 
 import awscrt.http
@@ -38,8 +40,13 @@ from botocore import UNSIGNED
 from botocore.compat import urlsplit
 from botocore.config import Config
 from botocore.exceptions import InvalidConfigError, NoCredentialsError
-from botocore.utils import ArnParser, InvalidArnException
+from botocore.utils import (
+    ArnParser,
+    InvalidArnException,
+    validate_region_name,
+)
 
+from s3transfer.compat import seekable
 from s3transfer.constants import FULL_OBJECT_CHECKSUM_ARGS, MB
 from s3transfer.exceptions import TransferNotDoneError
 from s3transfer.futures import BaseTransferFuture, BaseTransferMeta
@@ -51,6 +58,23 @@ from s3transfer.utils import (
     get_callbacks,
     is_s3express_bucket,
 )
+
+try:
+    from botocore.context import get_context, start_as_current_context
+except ImportError:
+    from contextlib import nullcontext as start_as_current_context
+
+    def get_context():
+        return None
+
+
+try:
+    from botocore.useragent import register_feature_id
+except ImportError:
+
+    def register_feature_id(feature_id):
+        pass
+
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +228,145 @@ def _has_minimum_crt_version(minimum_version):
     return crt_version_tuple >= minimum_version
 
 
+def _create_region_signing_config(region):
+    # aws-c-s3 fills in the fields left unset, such as the credentials and
+    # the service name, with the client's credentials and S3 defaults.
+    return AwsSigningConfig(
+        algorithm=AwsSigningAlgorithm.V4,
+        region=region,
+        use_double_uri_encode=False,
+        should_normalize_uri_path=False,
+    )
+
+
+class CRTS3RegionRedirectPolicy:
+    """Decides whether and where a failed CRT transfer is retried.
+
+    The region is read from the error by the request serializer. If the
+    error doesn't name it, ``head_bucket_region`` is used to look it up.
+    """
+
+    def __init__(self, crt_request_serializer, head_bucket_region=None):
+        self._crt_request_serializer = crt_request_serializer
+        self._head_bucket_region = head_bucket_region
+        # Lets transfers that fail at the same time share one region lookup,
+        # which may be a HeadBucket request.
+        self._redirect_lock = threading.Lock()
+
+    def is_error_redirect_candidate(
+        self,
+        bucket,
+        transfer_type,
+        error,
+        is_region_redirect,
+        bytes_transferred,
+        cancelled,
+        is_replayable,
+    ):
+        """Return whether a failed request may be worth redirecting.
+
+        This never makes a request, so it is safe to call on a CRT
+        completion thread.
+        """
+        if is_region_redirect or cancelled:
+            return False
+        if not is_replayable:
+            logger.debug(
+                'Not redirecting transfer for bucket %s because its stream '
+                'cannot be replayed.',
+                bucket,
+            )
+            return False
+        if bytes_transferred:
+            # Replaying would duplicate bytes or double count progress.
+            logger.debug(
+                'Not redirecting transfer for bucket %s because it already '
+                'transferred %s bytes.',
+                bucket,
+                bytes_transferred,
+            )
+            return False
+        if ArnParser.is_arn(bucket) or is_s3express_bucket(bucket):
+            return False
+        # Parsing the error is the most expensive check, so it runs last.
+        return self._crt_request_serializer.is_redirect_error(
+            transfer_type, error
+        )
+
+    def get_retry_region(
+        self, bucket, transfer_type, error, request_region=None
+    ):
+        """Return the region to retry a failed request in, or ``None``.
+
+        A returned region is cached, so later transfers to the bucket use it
+        too. This may make a HeadBucket request, so it must not be called on
+        a CRT completion thread.
+
+        :type request_region: Optional[str]
+        :param request_region: The region the failed request was made in, or
+            ``None`` if it used the configured region.
+        """
+        retry_region = self._get_cached_retry_region(bucket, request_region)
+        if retry_region is not None:
+            return retry_region
+        with self._redirect_lock:
+            # Another transfer may have found the region while this one waited.
+            retry_region = self._get_cached_retry_region(
+                bucket, request_region
+            )
+            if retry_region is not None:
+                return retry_region
+            return self._discover_bucket_region(
+                bucket, transfer_type, error, request_region
+            )
+
+    def _get_cached_retry_region(self, bucket, request_region):
+        cached_region = self._crt_request_serializer.get_cached_bucket_region(
+            bucket
+        )
+        if cached_region is None or cached_region == request_region:
+            # Retrying in the region that just failed would fail again.
+            return None
+        return cached_region
+
+    def _discover_bucket_region(
+        self, bucket, transfer_type, error, request_region=None
+    ):
+        try:
+            new_region = self._crt_request_serializer.get_bucket_region(
+                bucket, transfer_type, error
+            )
+            if new_region is None and self._head_bucket_region is not None:
+                new_region = self._head_bucket_region(bucket)
+        except Exception as redirect_error:
+            logger.debug(
+                'Unable to determine S3 redirect region.',
+                exc_info=redirect_error,
+            )
+            return None
+        if new_region is None:
+            return None
+        failed_region = (
+            request_region
+            or self._crt_request_serializer.get_configured_region()
+        )
+        if new_region == failed_region:
+            logger.debug(
+                'Not redirecting transfer for bucket %s because it was '
+                'already made in region %s.',
+                bucket,
+                new_region,
+            )
+            return None
+        logger.debug(
+            'Redirecting CRT S3 transfer for bucket %s to region %s',
+            bucket,
+            new_region,
+        )
+        self._crt_request_serializer.cache_bucket_region(bucket, new_region)
+        return new_region
+
+
 class CRTTransferManager:
     ALLOWED_DOWNLOAD_ARGS = TransferManager.ALLOWED_DOWNLOAD_ARGS
     ALLOWED_UPLOAD_ARGS = TransferManager.ALLOWED_UPLOAD_ARGS
@@ -217,6 +380,11 @@ class CRTTransferManager:
         self, crt_s3_client, crt_request_serializer, osutil=None, config=None
     ):
         """A transfer manager interface for Amazon S3 on CRT s3 client.
+
+        A transfer to a bucket in another region is retried in the bucket's
+        region, the way botocore follows S3 region redirects. This needs a
+        serializer that supports redirects, such as
+        ``BotocoreCRTRequestSerializer``.
 
         :type crt_s3_client: awscrt.s3.S3Client
         :param crt_s3_client: The CRT s3 client, handling all the
@@ -242,8 +410,13 @@ class CRTTransferManager:
             self._osutil,
             config,
         )
+        self._crt_request_serializer = crt_request_serializer
         self._crt_exception_translator = (
             crt_request_serializer.translate_crt_exception
+        )
+        self._region_redirect_policy = CRTS3RegionRedirectPolicy(
+            crt_request_serializer,
+            head_bucket_region=self._head_bucket_region,
         )
         self._future_coordinators = []
         self._semaphore = threading.Semaphore(128)  # not configurable
@@ -373,6 +546,40 @@ class CRTTransferManager:
     def _release_semaphore(self, **kwargs):
         self._semaphore.release()
 
+    def _head_bucket_region(self, bucket):
+        # Sent on the transfer's CRT client so it's signed with the same
+        # credentials. S3 includes x-amz-bucket-region even on an error.
+        request = self._crt_request_serializer.serialize_head_bucket_request(
+            bucket
+        )
+        if request is None:
+            return None
+        response_headers = {}
+
+        def on_headers(status_code, headers, **kwargs):
+            response_headers.update(headers)
+
+        s3_request = self._crt_s3_client.make_request(
+            type=S3RequestType.DEFAULT,
+            operation_name='HeadBucket',
+            request=request,
+            on_headers=on_headers,
+        )
+        try:
+            s3_request.finished_future.result()
+        except awscrt.s3.S3ResponseError as e:
+            response_headers.update(e.headers or [])
+        region = next(
+            (
+                value
+                for name, value in response_headers.items()
+                if name.lower() == 'x-amz-bucket-region'
+            ),
+            None,
+        )
+        validate_region_name(region)
+        return region
+
     def _submit_transfer(self, request_type, call_args):
         on_done_after_calls = [self._release_semaphore]
         coordinator = CRTTransferCoordinator(
@@ -386,6 +593,21 @@ class CRTTransferManager:
         future = CRTTransferFuture(**components)
         afterdone = AfterDoneHandler(coordinator)
         on_done_after_calls.append(afterdone)
+        # Serializing can rewrite an ARN in call_args, so keep the bucket the
+        # caller passed for redirect decisions and the region cache.
+        bucket = call_args.bucket
+        # A redirected upload resends its stream from where it started.
+        is_replayable = True
+        upload_stream_position = None
+        if request_type == 'put_object' and not isinstance(
+            call_args.fileobj, str
+        ):
+            try:
+                is_replayable = seekable(call_args.fileobj)
+                if is_replayable:
+                    upload_stream_position = call_args.fileobj.tell()
+            except (AttributeError, OSError, ValueError):
+                is_replayable = False
 
         try:
             self._semaphore.acquire()
@@ -393,22 +615,44 @@ class CRTTransferManager:
                 future, 'queued'
             )
             on_queued()
-            crt_callargs = self._s3_args_creator.get_make_request_args(
+
+            def create_request(is_region_redirect):
+                if is_region_redirect and upload_stream_position is not None:
+                    call_args.fileobj.seek(upload_stream_position)
+                with self._crt_request_serializer.bucket_region(
+                    bucket
+                ) as region:
+                    crt_callargs = self._s3_args_creator.get_make_request_args(
+                        request_type,
+                        call_args,
+                        coordinator,
+                        future,
+                        on_done_after_calls,
+                    )
+                if region is not None and 'signing_config' not in crt_callargs:
+                    # The request is built for the bucket's region, so it
+                    # must be signed for it too. The client's region is only
+                    # its default signing region.
+                    crt_callargs['signing_config'] = (
+                        _create_region_signing_config(region)
+                    )
+                return crt_callargs, region
+
+            coordinator.submit(
+                self._crt_s3_client,
+                create_request,
+                self._region_redirect_policy,
+                bucket,
                 request_type,
-                call_args,
-                coordinator,
-                future,
-                on_done_after_calls,
+                is_replayable=is_replayable,
             )
-            crt_s3_request = self._crt_s3_client.make_request(**crt_callargs)
         except Exception as e:
             coordinator.set_exception(e, True)
             on_done = self._s3_args_creator.get_crt_callback(
                 future, 'done', after_subscribers=on_done_after_calls
             )
+            coordinator.complete(e)
             on_done(error=e)
-        else:
-            coordinator.set_s3_request(crt_s3_request)
         self._future_coordinators.append(coordinator)
 
         self._id_counter += 1
@@ -492,6 +736,45 @@ class BaseCRTRequestSerializer:
     def translate_crt_exception(self, exception):
         raise NotImplementedError('translate_crt_exception()')
 
+    # Serializers that don't override the methods below never redirect, so
+    # their transfers stay in the configured region.
+
+    def get_cached_bucket_region(self, bucket):
+        """Return the region already found for a bucket, if any."""
+        return None
+
+    def cache_bucket_region(self, bucket, region):
+        """Remember the region a bucket was found in."""
+
+    @contextlib.contextmanager
+    def bucket_region(self, bucket):
+        """Serialize requests for a bucket in its cached region.
+
+        Yields the region requests are built for, or ``None`` for the
+        configured region.
+        """
+        yield None
+
+    def is_redirect_error(self, transfer_type, error):
+        """Return whether a failed request reports a region redirect."""
+        return False
+
+    def get_bucket_region(self, bucket, transfer_type, error):
+        """Return the region a failed request should be retried in, if any."""
+        return None
+
+    def serialize_head_bucket_request(self, bucket):
+        """Serialize a HeadBucket request for finding a bucket's region.
+
+        Returns ``None`` if this serializer can't, in which case a region
+        missing from a redirect error isn't looked up.
+        """
+        return None
+
+    def get_configured_region(self):
+        """Return the region requests are serialized for by default."""
+        return None
+
 
 class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
     def __init__(self, session, client_kwargs=None):
@@ -509,8 +792,16 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
         self._session = session
         if client_kwargs is None:
             client_kwargs = {}
+        client_kwargs = client_kwargs.copy()
         self._resolve_client_config(session, client_kwargs)
         self._client = create_nested_client(session, **client_kwargs)
+        self._region_cache = {}
+        self._region_cache_lock = threading.Lock()
+        # Region requests on this thread are being built for. It's per
+        # thread so a region cached by another thread can't change a
+        # request mid-build, leaving its URL and signature in different
+        # regions.
+        self._region_override = threading.local()
         self._client.meta.events.register(
             'request-created.s3.*', self._capture_http_request
         )
@@ -522,6 +813,9 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
         )
         self._client.meta.events.register(
             'before-call.s3.*', self._remove_checksum_context
+        )
+        self._client.meta.events.register(
+            'before-endpoint-resolution.s3', self._apply_region_override
         )
 
     def _resolve_client_config(self, session, client_kwargs):
@@ -657,6 +951,136 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
         if "checksum" in request_context:
             del request_context["checksum"]
 
+    def get_cached_bucket_region(self, bucket):
+        with self._region_cache_lock:
+            return self._region_cache.get(bucket)
+
+    def cache_bucket_region(self, bucket, region):
+        with self._region_cache_lock:
+            self._region_cache[bucket] = region
+
+    def get_configured_region(self):
+        return self._client.meta.region_name
+
+    @contextlib.contextmanager
+    def bucket_region(self, bucket):
+        region = self.get_cached_bucket_region(bucket)
+        if region == self.get_configured_region():
+            # Requests in the configured region need no signing override.
+            region = None
+        previous = getattr(self._region_override, 'value', None)
+        override = None
+        if region is not None:
+            override = (bucket, region)
+        self._region_override.value = override
+        try:
+            yield region
+        finally:
+            self._region_override.value = previous
+
+    def _apply_region_override(self, builtins, params, **kwargs):
+        # Same as botocore's S3RegionRedirectorv2.redirect_from_cache, but
+        # only for the region bucket_region() yielded on this thread.
+        override = getattr(self._region_override, 'value', None)
+        if override is None:
+            return
+        bucket, region = override
+        if params.get('Bucket') == bucket:
+            builtins['AWS::Region'] = region
+            register_feature_id('S3_REGION_REDIRECT')
+
+    def is_redirect_error(self, transfer_type, error):
+        """Return whether a CRT error says the bucket is in another region.
+
+        This parses the error but never makes a request, so it is safe to
+        call on a CRT completion thread.
+        """
+        redirect_args = self._get_redirect_args(transfer_type, error)
+        if redirect_args is None:
+            return False
+        return _is_region_redirect_response(*redirect_args)
+
+    def get_bucket_region(self, bucket, transfer_type, error):
+        """Return the region a CRT redirect error points a bucket to.
+
+        Returns ``None`` if the error doesn't name the region.
+        """
+        if ArnParser.is_arn(bucket):
+            return None
+        redirect_args = self._get_redirect_args(transfer_type, error)
+        if redirect_args is None:
+            return None
+        if not _is_region_redirect_response(*redirect_args):
+            return None
+        _, parsed_response, _ = redirect_args
+        return self._find_bucket_region(bucket, parsed_response)
+
+    def _get_redirect_args(self, transfer_type, error):
+        if not isinstance(error, awscrt.s3.S3ResponseError):
+            return None
+        translated_error = self._translate_crt_s3_response_error(error)
+        if translated_error is None:
+            return None
+        operation_name = (
+            translated_error.operation_name
+            or self._client.meta.method_to_api_mapping[transfer_type]
+        )
+        return error.status_code, translated_error.response, operation_name
+
+    def _find_bucket_region(self, bucket, parsed_response):
+        # Same lookup order as botocore's S3RegionRedirectorv2.
+        headers = parsed_response.get('ResponseMetadata', {}).get(
+            'HTTPHeaders', {}
+        )
+        region = headers.get('x-amz-bucket-region')
+        if region is None:
+            region = parsed_response.get('Error', {}).get('Region')
+        validate_region_name(region)
+        return region
+
+    def serialize_head_bucket_request(self, bucket):
+        botocore_http_request = self._client.head_bucket(Bucket=bucket)[
+            'HTTPRequest'
+        ]
+        return self._convert_to_crt_http_request(botocore_http_request)
+
+
+def _is_region_redirect_response(status_code, parsed_response, operation_name):
+    # Same checks as botocore's S3RegionRedirectorv2.redirect_from_error.
+    error = parsed_response.get('Error', {})
+    error_code = error.get('Code')
+    headers = parsed_response.get('ResponseMetadata', {}).get(
+        'HTTPHeaders', {}
+    )
+    # A Head* request signed for the wrong region gets a 400 with no body.
+    is_special_head_object = (
+        error_code in ('301', '400') and operation_name == 'HeadObject'
+    )
+    is_special_head_bucket = (
+        error_code in ('301', '400')
+        and operation_name == 'HeadBucket'
+        and 'x-amz-bucket-region' in headers
+    )
+    is_wrong_signing_region = (
+        error_code == 'AuthorizationHeaderMalformed' and 'Region' in error
+    )
+    is_redirect_status = status_code in (301, 302, 307)
+    is_permanent_redirect = error_code == 'PermanentRedirect'
+    is_opt_in_region_redirect = (
+        error_code == 'IllegalLocationConstraintException'
+        and operation_name != 'CreateBucket'
+    )
+    return any(
+        [
+            is_special_head_object,
+            is_special_head_bucket,
+            is_wrong_signing_region,
+            is_redirect_status,
+            is_permanent_redirect,
+            is_opt_in_region_redirect,
+        ]
+    )
+
 
 class FakeRawResponse(BytesIO):
     def stream(self, amt=1024, decode_content=None):
@@ -687,22 +1111,45 @@ class BotocoreCRTCredentialsWrapper:
 
 
 class CRTTransferCoordinator:
-    """A helper class for managing CRTTransferFuture"""
+    """A helper class for managing CRTTransferFuture
+
+    One transfer can make two CRT requests if it follows a bucket region
+    redirect. The coordinator's completion future covers both.
+    """
 
     def __init__(
-        self, transfer_id=None, s3_request=None, exception_translator=None
+        self,
+        transfer_id=None,
+        s3_request=None,
+        exception_translator=None,
+        completion_future=None,
     ):
         self.transfer_id = transfer_id
         self._exception_translator = exception_translator
         self._s3_request = s3_request
         self._lock = threading.Lock()
         self._exception = None
-        self._crt_future = None
+        self._completion_future = completion_future or Future()
+        self._completion_started = False
         self._done_event = threading.Event()
+        self._cancelled = False
+        self._redirect_retry_started = False
+        self._crt_s3_client = None
+        self._request_factory = None
+        self._region_redirect_policy = None
+        self._bucket = None
+        self._transfer_type = None
+        self._is_replayable = True
+        self._context = None
 
     @property
     def s3_request(self):
         return self._s3_request
+
+    @property
+    def cancelled(self):
+        with self._lock:
+            return self._cancelled
 
     def set_done_callbacks_complete(self):
         self._done_event.set()
@@ -716,17 +1163,20 @@ class CRTTransferCoordinator:
                 self._exception = exception
 
     def cancel(self):
-        if self._s3_request:
-            self._s3_request.cancel()
+        with self._lock:
+            self._cancelled = True
+            s3_request = self._s3_request
+        if s3_request:
+            s3_request.cancel()
 
     def result(self, timeout=None):
         if self._exception:
             raise self._exception
         try:
-            self._crt_future.result(timeout)
+            self._completion_future.result(timeout)
         except KeyboardInterrupt:
             self.cancel()
-            self._crt_future.result(timeout)
+            self._completion_future.result(timeout)
             raise
         except Exception as e:
             self.handle_exception(e)
@@ -750,19 +1200,205 @@ class CRTTransferCoordinator:
             raise exc
 
     def done(self):
-        if self._crt_future is None:
-            return False
-        return self._crt_future.done()
+        return self._completion_future.done()
 
-    def set_s3_request(self, s3_request):
-        self._s3_request = s3_request
-        self._crt_future = self._s3_request.finished_future
+    def submit(
+        self,
+        crt_s3_client,
+        request_factory,
+        region_redirect_policy,
+        bucket,
+        transfer_type,
+        is_replayable=True,
+    ):
+        """Make the transfer's CRT request.
+
+        :type crt_s3_client: awscrt.s3.S3Client
+        :param crt_s3_client: The client every request is made on. A
+            redirected request is signed for the bucket's region instead
+            of using another client.
+
+        :type request_factory: Callable
+        :param request_factory: Called with ``is_region_redirect`` and returns
+            the ``make_request`` kwargs and the region the request was built
+            for (``None`` for the configured region).
+
+        :type region_redirect_policy:
+            Optional[s3transfer.crt.CRTS3RegionRedirectPolicy]
+        :param region_redirect_policy: Decides whether a failed request is
+            retried in the bucket's region. If ``None``, it never is.
+        """
+        self._crt_s3_client = crt_s3_client
+        self._request_factory = request_factory
+        self._region_redirect_policy = region_redirect_policy
+        self._bucket = bucket
+        self._transfer_type = transfer_type
+        self._is_replayable = is_replayable
+        # A redirect runs on its own thread, which doesn't inherit
+        # botocore's context, such as the user agent feature IDs.
+        self._context = get_context()
+        self._start_request(is_region_redirect=False)
+
+    def _start_request(self, is_region_redirect):
+        with self._lock:
+            if self._cancelled:
+                raise CancelledError()
+            if is_region_redirect:
+                self._redirect_retry_started = True
+        crt_callargs, request_region = self._request_factory(
+            is_region_redirect
+        )
+        on_done = crt_callargs['on_done']
+        on_progress = crt_callargs['on_progress']
+        bytes_transferred = 0
+
+        def track_progress(transferred):
+            nonlocal bytes_transferred
+            bytes_transferred += transferred
+            on_progress(transferred)
+
+        def finish(error, kwargs):
+            try:
+                on_done(error=error, **kwargs)
+            finally:
+                # Normally completed from on_done by
+                # complete_from_done_callback, after the rename.
+                self.complete(error)
+
+        def redirect_and_finish(error, kwargs):
+            # Every path must complete the transfer, or result() blocks
+            # forever.
+            try:
+                new_region = self._region_redirect_policy.get_retry_region(
+                    self._bucket,
+                    self._transfer_type,
+                    error,
+                    request_region,
+                )
+                if new_region is not None:
+                    try:
+                        self._start_request(is_region_redirect=True)
+                        return
+                    except Exception as retry_error:
+                        retry_error.__cause__ = error
+                        error = retry_error
+                        self.set_exception(retry_error, True)
+            except Exception as redirect_error:
+                logger.debug(
+                    'Unable to determine whether to redirect transfer for '
+                    'bucket %s.',
+                    self._bucket,
+                    exc_info=redirect_error,
+                )
+            finish(error, kwargs)
+
+        def request_done(error=None, **kwargs):
+            if error is not None and self._can_redirect(
+                error, is_region_redirect, bytes_transferred
+            ):
+                # This runs on a CRT completion thread. Finding the region
+                # and building the retry can block, which would stall every
+                # transfer sharing the event loop.
+                if self._dispatch_redirect(redirect_and_finish, error, kwargs):
+                    return
+            finish(error, kwargs)
+
+        crt_callargs['on_done'] = request_done
+        crt_callargs['on_progress'] = track_progress
+        s3_request = self._crt_s3_client.make_request(**crt_callargs)
+        self.set_s3_request(s3_request, is_region_redirect=is_region_redirect)
+
+    def _can_redirect(self, error, is_region_redirect, bytes_transferred):
+        if self._region_redirect_policy is None:
+            return False
+        try:
+            return self._region_redirect_policy.is_error_redirect_candidate(
+                bucket=self._bucket,
+                transfer_type=self._transfer_type,
+                error=error,
+                is_region_redirect=is_region_redirect,
+                bytes_transferred=bytes_transferred,
+                cancelled=self.cancelled,
+                is_replayable=self._is_replayable,
+            )
+        except Exception as redirect_error:
+            logger.debug(
+                'Unable to determine whether transfer for bucket %s can be '
+                'redirected.',
+                self._bucket,
+                exc_info=redirect_error,
+            )
+            return False
+
+    def _dispatch_redirect(self, fn, *args):
+        """Run a region redirect off the CRT completion thread.
+
+        Returns whether it started.
+        """
+
+        def run():
+            with start_as_current_context(self._context):
+                fn(*args)
+
+        try:
+            threading.Thread(target=run, name='crt-s3-region-redirect').start()
+        except RuntimeError as thread_error:
+            # Running it inline could deadlock this CRT thread.
+            logger.debug(
+                'Unable to start S3 region redirect, not redirecting.',
+                exc_info=thread_error,
+            )
+            return False
+        return True
+
+    def set_s3_request(self, s3_request, is_region_redirect=False):
+        """Make a CRT request the one the transfer acts on."""
+        with self._lock:
+            if not is_region_redirect and self._redirect_retry_started:
+                # The original request failed and started its retry before
+                # make_request() returned, so the retry stays active.
+                return
+            if is_region_redirect:
+                self._redirect_retry_started = True
+            self._s3_request = s3_request
+            cancelled = self._cancelled
+        if cancelled:
+            s3_request.cancel()
+
+    def complete_from_done_callback(self, error=None, **kwargs):
+        """Complete the transfer from a done callback.
+
+        Runs after the download rename and before the subscribers, so a
+        rename failure is what ``result()`` reports, and subscribers that
+        call ``result()`` don't block.
+        """
+        if error is None:
+            error = self._exception
+        self.complete(error)
+
+    def complete(self, error=None):
+        """Complete the transfer after its last CRT request finishes."""
+        with self._lock:
+            if self._completion_started or self._completion_future.done():
+                return
+            self._completion_started = True
+            completion_future = self._completion_future
+            # No more requests will be made. The request factory holds the
+            # call args, including an upload's stream, and the manager keeps
+            # every coordinator until it shuts down.
+            self._request_factory = None
+        if error is None:
+            completion_future.set_result(None)
+        else:
+            completion_future.set_exception(error)
 
 
 CRTConfigParameter = namedtuple('CRTConfigParameter', ['name', 'min_version'])
 
 
 class S3ClientArgsCreator:
+    _DOWNLOAD_TEMP_FILENAME = '_crt_download_temp_filename'
+
     _CRT_ARG_TO_CONFIG_PARAM = {
         'max_active_connections_override': CRTConfigParameter(
             'max_request_concurrency', (0, 29, 0)
@@ -886,12 +1522,18 @@ class S3ClientArgsCreator:
             call_args.extra_args["Body"] = call_args.fileobj
 
         checksum_config = None
+        provided_checksum_algorithm = None
         if not any(
             checksum_arg in call_args.extra_args
             for checksum_arg in FULL_OBJECT_CHECKSUM_ARGS
         ):
-            checksum_algorithm = call_args.extra_args.pop(
-                'ChecksumAlgorithm', 'CRC32'
+            # CRT adds this checksum itself, so it's hidden from botocore
+            # while serializing and put back for a redirected attempt.
+            provided_checksum_algorithm = call_args.extra_args.pop(
+                'ChecksumAlgorithm', None
+            )
+            checksum_algorithm = (
+                provided_checksum_algorithm or 'CRC32'
             ).upper()
             checksum_config = awscrt.s3.S3ChecksumConfig(
                 algorithm=awscrt.s3.S3ChecksumAlgorithm[checksum_algorithm],
@@ -903,14 +1545,20 @@ class S3ClientArgsCreator:
         # automatically add trailing checksums to its uploads.
         call_args.extra_args["ContentMD5"] = "override-to-be-removed"
 
-        make_request_args = self._default_get_make_request_args(
-            request_type=request_type,
-            call_args=call_args,
-            coordinator=coordinator,
-            future=future,
-            on_done_before_calls=on_done_before_calls,
-            on_done_after_calls=on_done_after_calls,
-        )
+        try:
+            make_request_args = self._default_get_make_request_args(
+                request_type=request_type,
+                call_args=call_args,
+                coordinator=coordinator,
+                future=future,
+                on_done_before_calls=on_done_before_calls,
+                on_done_after_calls=on_done_after_calls,
+            )
+        finally:
+            if provided_checksum_algorithm is not None:
+                call_args.extra_args['ChecksumAlgorithm'] = (
+                    provided_checksum_algorithm
+                )
         make_request_args['send_filepath'] = send_filepath
         make_request_args['checksum_config'] = checksum_config
         if self._config is not None:
@@ -933,7 +1581,18 @@ class S3ClientArgsCreator:
         checksum_config = awscrt.s3.S3ChecksumConfig(validate_response=True)
         if isinstance(call_args.fileobj, str):
             final_filepath = call_args.fileobj
-            recv_filepath = self._os_utils.get_temp_filename(final_filepath)
+            # A redirected download makes a second CRT request. Both use one
+            # temp file so the final done callback cleans up the right one.
+            recv_filepath = future.meta.user_context.get(
+                self._DOWNLOAD_TEMP_FILENAME
+            )
+            if recv_filepath is None:
+                recv_filepath = self._os_utils.get_temp_filename(
+                    final_filepath
+                )
+                future.meta.user_context[self._DOWNLOAD_TEMP_FILENAME] = (
+                    recv_filepath
+                )
             on_done_before_calls.append(
                 RenameTempFileHandler(
                     coordinator, final_filepath, recv_filepath, self._os_utils
@@ -976,7 +1635,11 @@ class S3ClientArgsCreator:
                 S3RequestType, request_type.upper(), S3RequestType.DEFAULT
             ),
             'on_done': self.get_crt_callback(
-                future, 'done', on_done_before_calls, on_done_after_calls
+                future,
+                'done',
+                on_done_before_calls
+                + [coordinator.complete_from_done_callback],
+                on_done_after_calls,
             ),
             'on_progress': self.get_crt_callback(future, 'progress'),
         }
@@ -1032,8 +1695,10 @@ class RenameTempFileHandler:
                 )
             except Exception as e:
                 self._osutil.remove_file(self._temp_filename)
-                # the CRT future has done already at this point
-                self._coordinator.set_exception(e)
+                # This runs after the transfer is marked done, so the error
+                # must override that result. Otherwise the download reports
+                # success without writing the file.
+                self._coordinator.set_exception(e, override=True)
 
 
 class AfterDoneHandler:

@@ -933,6 +933,20 @@ class ImmediatelyWriteIOGetObjectTask(GetObjectTask):
         task()
 
 
+def _write_all(fileobj, data):
+    while True:
+        written = fileobj.write(data)
+        # Some file-like objects consume the entire input without returning
+        # a byte count. Keep supporting that convention.
+        if written is None or written == len(data):
+            return
+        if written <= 0 or written > len(data):
+            raise OSError(
+                'write() made no progress or returned an invalid count'
+            )
+        data = data[written:]
+
+
 class IOWriteTask(Task):
     def _main(self, fileobj, data, offset):
         """Pulls off an io queue to write contents to a file
@@ -942,7 +956,7 @@ class IOWriteTask(Task):
         :param offset: The offset to write the data to.
         """
         fileobj.seek(offset)
-        fileobj.write(data)
+        _write_all(fileobj, data)
 
 
 class IOStreamingWriteTask(Task):
@@ -958,7 +972,7 @@ class IOStreamingWriteTask(Task):
         :param data: The data to write
 
         """
-        fileobj.write(data)
+        _write_all(fileobj, data)
 
 
 class IORenameFileTask(Task):

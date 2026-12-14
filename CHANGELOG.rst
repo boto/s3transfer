@@ -2,6 +2,13 @@
 CHANGELOG
 =========
 
+0.19.4
+======
+
+* enhancement:CRT: Follow S3 bucket region redirects in CRTTransferManager, the way the classic transfer manager does.
+* enhancement:``crt``: CRT uploads and downloads now raise the original botocore exception when credentials can't be obtained, with the ``AwsCrtError`` as its cause. With botocore 1.45.0 or later, credentials that S3 rejects as expired are now marked for refresh instead of being reused until their normal refresh time.
+
+
 0.19.3
 ======
 

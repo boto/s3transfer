@@ -16,7 +16,7 @@ import os
 import shutil
 import tempfile
 import time
-from io import BytesIO
+from io import BytesIO, RawIOBase
 
 from botocore.client import Config
 from botocore.exceptions import ClientError
@@ -40,6 +40,40 @@ from tests import (
     skip_if_using_serial_implementation,
     skip_if_windows,
 )
+
+
+class ShortWritingStream(RawIOBase):
+    """A valid raw stream that accepts only part of each write."""
+
+    def __init__(self, seekable, write_limit=2, fail_after=None):
+        super().__init__()
+        self.storage = BytesIO()
+        self.can_seek = seekable
+        self.write_limit = write_limit
+        self.fail_after = fail_after
+        self.write_calls = 0
+
+    def writable(self):
+        return True
+
+    def seekable(self):
+        return self.can_seek
+
+    def seek(self, offset, whence=0):
+        if not self.can_seek:
+            return super().seek(offset, whence)
+        return self.storage.seek(offset, whence)
+
+    def tell(self):
+        if not self.can_seek:
+            return super().tell()
+        return self.storage.tell()
+
+    def write(self, data):
+        if self.fail_after is not None and self.write_calls >= self.fail_after:
+            raise OSError('output stream failed')
+        self.write_calls += 1
+        return self.storage.write(data[: self.write_limit])
 
 
 class BaseDownloadTest(BaseGeneralInterfaceTest):
@@ -201,6 +235,47 @@ class BaseDownloadTest(BaseGeneralInterfaceTest):
         # Ensure that the contents are correct
         with open(self.filename, 'rb') as f:
             self.assertEqual(self.content, f.read())
+
+    def test_download_with_short_writes(self):
+        for seekable in (True, False):
+            for write_limit in (1, 2):
+                with self.subTest(seekable=seekable, write_limit=write_limit):
+                    self.add_head_object_response()
+                    self.add_successful_get_object_responses()
+                    with ShortWritingStream(seekable, write_limit) as stream:
+                        self.manager.download(
+                            self.bucket, self.key, stream
+                        ).result()
+                        self.assertEqual(
+                            stream.storage.getvalue(), self.content
+                        )
+                    self.stubber.assert_no_pending_responses()
+
+    def _assert_download_write_error(self, seekable, write_limit, fail_after):
+        self.add_head_object_response()
+        self.add_successful_get_object_responses()
+        with ShortWritingStream(seekable, write_limit, fail_after) as stream:
+            future = self.manager.download(self.bucket, self.key, stream)
+            message = (
+                'no progress' if write_limit == 0 else 'output stream failed'
+            )
+            with self.assertRaisesRegex(OSError, message):
+                future.result()
+            expected = b'' if write_limit == 0 else self.content[:write_limit]
+            self.assertEqual(stream.storage.getvalue(), expected)
+            self.assertEqual(stream.write_calls, 1)
+
+    def test_download_rejects_zero_length_write(self):
+        self._assert_download_write_error(True, 0, None)
+
+    def test_download_rejects_zero_length_streaming_write(self):
+        self._assert_download_write_error(False, 0, None)
+
+    def test_download_propagates_error_after_short_write(self):
+        self._assert_download_write_error(True, 2, 1)
+
+    def test_download_propagates_error_after_short_streaming_write(self):
+        self._assert_download_write_error(False, 2, 1)
 
     def test_download_cleanup_on_failure(self):
         self.add_head_object_response()

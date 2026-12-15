@@ -323,6 +323,21 @@ class UploadFilenameInputManager(UploadInputManager):
         return int(math.ceil(transfer_future.meta.size / float(part_size)))
 
 
+def _read_up_to(fileobj, amount):
+    data = fileobj.read(amount)
+    if len(data) == amount or not data:
+        return data
+    # Raw streams may return fewer bytes without reaching EOF. Buffer at most
+    # the requested amount so that short reads do not create undersized parts.
+    buffered = bytearray(data)
+    while len(buffered) < amount:
+        chunk = fileobj.read(amount - len(buffered))
+        if chunk == b'':
+            break
+        buffered.extend(chunk)
+    return bytes(buffered)
+
+
 class UploadSeekableInputManager(UploadFilenameInputManager):
     """Upload utility for an open file object"""
 
@@ -356,7 +371,7 @@ class UploadSeekableInputManager(UploadFilenameInputManager):
         # points to the same OS filehandle which causes concurrency
         # issues). So instead we need to read from the fileobj and
         # chunk the data out to separate file-like objects in memory.
-        data = fileobj.read(kwargs['part_size'])
+        data = _read_up_to(fileobj, kwargs['part_size'])
         # We return the length of the data instead of the full_file_size
         # because we partitioned the data into separate BytesIO objects
         # meaning the BytesIO object has no knowledge of its start position
@@ -461,7 +476,7 @@ class UploadNonSeekableInputManager(UploadInputManager):
         """
         # If the the initial data is empty, we simply read from the fileobj
         if len(self._initial_data) == 0:
-            return fileobj.read(amount)
+            return _read_up_to(fileobj, amount)
 
         # If the requested number of bytes is less than the amount of
         # initial data, pull entirely from initial data.
@@ -477,7 +492,7 @@ class UploadNonSeekableInputManager(UploadInputManager):
         # satisfy the number of bytes requested. Pull out the remaining
         # initial data and read the rest from the fileobj.
         amount_to_read = amount - len(self._initial_data)
-        data = self._initial_data + fileobj.read(amount_to_read)
+        data = self._initial_data + _read_up_to(fileobj, amount_to_read)
 
         # Zero out initial data so we don't hang onto the data any more.
         if truncate:

@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 import time
-from io import BytesIO
+from io import BytesIO, RawIOBase
 
 from botocore.awsrequest import AWSRequest
 from botocore.client import Config
@@ -27,11 +27,45 @@ from s3transfer.upload import UploadSubmissionTask
 from s3transfer.utils import ChunksizeAdjuster
 from tests import (
     BaseGeneralInterfaceTest,
+    FileSizeProvider,
     NonSeekableReader,
     RecordingOSUtils,
     RecordingSubscriber,
     mock,
 )
+
+
+class ShortReadingStream(RawIOBase):
+    """Use RawIOBase.read with a valid short-reading primitive."""
+
+    def __init__(self, data, seekable, fail_after=None):
+        super().__init__()
+        self.storage = BytesIO(data)
+        self.can_seek = seekable
+        self.fail_after = fail_after
+        self.read_calls = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return self.can_seek
+
+    def seek(self, offset, whence=0):
+        if not self.can_seek:
+            return super().seek(offset, whence)
+        return self.storage.seek(offset, whence)
+
+    def tell(self):
+        if not self.can_seek:
+            return super().tell()
+        return self.storage.tell()
+
+    def readinto(self, data):
+        if self.fail_after is not None and self.read_calls >= self.fail_after:
+            raise OSError('input stream failed')
+        self.read_calls += 1
+        return self.storage.readinto(memoryview(data)[:1])
 
 
 class BaseUploadTest(BaseGeneralInterfaceTest):
@@ -333,6 +367,22 @@ class TestNonMultipartUpload(BaseUploadTest):
         for allowed_upload_arg in allowed_upload_arg:
             self.assertIn(allowed_upload_arg, op_model.input_shape.members)
 
+    def test_nonmultipart_short_reads_and_empty_input(self):
+        for content in (self.content, b''):
+            with self.subTest(content=content):
+                self.add_put_object_response_with_default_expected_params()
+                with ShortReadingStream(content, False) as stream:
+                    self.manager.upload(stream, self.bucket, self.key).result()
+                self.assertEqual(self.sent_bodies[-1], content)
+                self.stubber.assert_no_pending_responses()
+
+    def test_upload_error_after_short_read(self):
+        with ShortReadingStream(self.content, False, fail_after=1) as stream:
+            future = self.manager.upload(stream, self.bucket, self.key)
+            with self.assertRaisesRegex(OSError, 'input stream failed'):
+                future.result()
+        self.assertEqual(self.sent_bodies, [])
+
     def test_upload_with_bandwidth_limiter(self):
         self.content = b'a' * 1024 * 1024
         with open(self.filename, 'wb') as f:
@@ -563,6 +613,33 @@ class TestMultipartUpload(BaseUploadTest):
         future.result()
         self.assert_expected_client_calls_were_correct()
         self.assert_upload_part_bodies_were_correct()
+
+    def _assert_multipart_short_reads(self, seekable, known_size=False):
+        self.config.multipart_threshold = self.chunksize
+        self._manager = TransferManager(self.client, self.config)
+        self.add_create_multipart_response_with_default_expected_params()
+        self.add_upload_part_responses_with_default_expected_params()
+        self.add_complete_multipart_response_with_default_expected_params()
+        subscribers = (
+            [FileSizeProvider(len(self.content))] if known_size else []
+        )
+        with ShortReadingStream(self.content, seekable) as stream:
+            future = self.manager.upload(
+                stream, self.bucket, self.key, subscribers=subscribers
+            )
+            future.result()
+            self.assertEqual(stream.storage.tell(), len(self.content))
+        self.assert_expected_client_calls_were_correct()
+        self.assert_upload_part_bodies_were_correct()
+
+    def test_multipart_short_reads_seekable(self):
+        self._assert_multipart_short_reads(True)
+
+    def test_multipart_short_reads_nonseekable(self):
+        self._assert_multipart_short_reads(False)
+
+    def test_multipart_short_reads_known_nonseekable(self):
+        self._assert_multipart_short_reads(False, known_size=True)
 
     def test_multipart_upload_with_negative_read_size(self):
         self.add_create_multipart_response_with_default_expected_params()

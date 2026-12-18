@@ -246,6 +246,24 @@ class BaseDownloadTest(BaseGeneralInterfaceTest):
         with open(self.filename, 'rb') as f:
             self.assertEqual(self.content, f.read())
 
+    def test_retry_for_nonseekable_filelike_obj(self):
+        self.config.io_chunksize = 3
+        self._manager = TransferManager(self.client, self.config)
+        self.add_head_object_response()
+        # Fail after part of the content was already written.
+        self.add_n_retryable_get_object_responses(1, num_reads=2)
+        self.add_successful_get_object_responses()
+
+        with open(self.filename, 'wb') as f:
+            future = self.manager.download(
+                self.bucket, self.key, NonSeekableWriter(f), self.extra_args
+            )
+            future.result()
+
+        self.stubber.assert_no_pending_responses()
+        with open(self.filename, 'rb') as f:
+            self.assertEqual(self.content, f.read())
+
     def test_retry_failure(self):
         self.add_head_object_response()
 

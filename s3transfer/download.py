@@ -129,6 +129,10 @@ class DownloadOutputManager:
             },
         )
 
+    def write_immediately(self, fileobj, data, offset):
+        """Write data in the current thread instead of the IO executor"""
+        self.get_io_write_task(fileobj, data, offset)()
+
     def get_final_io_task(self):
         """Get the final io task to complete the download
 
@@ -245,6 +249,16 @@ class DownloadNonSeekableOutputManager(DownloadOutputManager):
                     fileobj,
                 )
                 super().queue_file_io_task(fileobj, data, offset)
+
+    def write_immediately(self, fileobj, data, offset):
+        if not data:
+            # An empty object still needs a write so that the file is opened.
+            super().write_immediately(fileobj, data, offset)
+            return
+        # The stream cannot seek back on a retry, so only write the data that
+        # has not been written yet.
+        for write in self._defer_queue.request_writes(offset, data):
+            super().write_immediately(fileobj, write['data'], write['offset'])
 
     def get_io_write_task(self, fileobj, data, offset):
         return IOStreamingWriteTask(
@@ -929,8 +943,7 @@ class ImmediatelyWriteIOGetObjectTask(GetObjectTask):
     """
 
     def _handle_io(self, download_output_manager, fileobj, chunk, index):
-        task = download_output_manager.get_io_write_task(fileobj, chunk, index)
-        task()
+        download_output_manager.write_immediately(fileobj, chunk, index)
 
 
 class IOWriteTask(Task):

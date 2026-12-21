@@ -1,0 +1,5 @@
+{
+  "type": "bugfix",
+  "category": "download",
+  "description": "Fix duplicated data when a nonmultipart download to a non-seekable stream is retried."
+}

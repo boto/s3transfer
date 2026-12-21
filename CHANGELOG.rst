@@ -2,6 +2,12 @@
 CHANGELOG
 =========
 
+0.19.5
+======
+
+* enhancement:Python: Declare support for Python 3.15
+
+
 0.19.4
 ======
 

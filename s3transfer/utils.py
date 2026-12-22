@@ -22,6 +22,7 @@ import threading
 from collections import defaultdict
 
 from botocore.exceptions import (
+    FlexibleChecksumError,
     IncompleteReadError,
     ReadTimeoutError,
     ResponseStreamingError,
@@ -47,6 +48,7 @@ S3_RETRYABLE_DOWNLOAD_ERRORS = (
     ReadTimeoutError,
     IncompleteReadError,
     ResponseStreamingError,
+    FlexibleChecksumError,
 )
 
 

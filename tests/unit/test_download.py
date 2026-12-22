@@ -18,6 +18,7 @@ from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import FlexibleChecksumError
 
 from s3transfer.bandwidth import BandwidthLimiter
 from s3transfer.compat import SOCKET_ERROR
@@ -791,6 +792,55 @@ class TestGetObjectTask(BaseTaskTest):
         # get_object keeps raising a socket error.
         with self.assertRaises(RetriesExceededError):
             self.transfer_coordinator.result()
+
+    def test_retries_on_flexible_checksum_error(self):
+        # Simulate FlexibleChecksumError raised after reading from the stream
+        # (e.g., checksum verification failing at EOF in botocore).
+        self.stubber.add_response(
+            'get_object',
+            service_response={
+                'Body': StreamWithError(
+                    copy.deepcopy(self.stream),
+                    FlexibleChecksumError(error_msg='checksum mismatch'),
+                    1,
+                )
+            },
+            expected_params={'Bucket': self.bucket, 'Key': self.key},
+        )
+        self.stubber.add_response(
+            'get_object',
+            service_response={'Body': self.stream},
+            expected_params={'Bucket': self.bucket, 'Key': self.key},
+        )
+        task = self.get_download_task(io_chunksize=1)
+        task()
+
+        self.stubber.assert_no_pending_responses()
+        expected_contents = [(0, bytes(self.content[0:1]))]
+        for i in range(len(self.content)):
+            expected_contents.append((i, bytes(self.content[i : i + 1])))
+        self.assert_io_writes(expected_contents)
+
+    def test_retries_on_flexible_checksum_error_exhausted(self):
+        for _ in range(self.max_attempts):
+            self.stubber.add_response(
+                'get_object',
+                service_response={
+                    'Body': StreamWithError(
+                        copy.deepcopy(self.stream),
+                        FlexibleChecksumError(error_msg='checksum mismatch'),
+                    )
+                },
+                expected_params={'Bucket': self.bucket, 'Key': self.key},
+            )
+
+        task = self.get_download_task()
+        task()
+        self.transfer_coordinator.announce_done()
+
+        with self.assertRaises(RetriesExceededError):
+            self.transfer_coordinator.result()
+        self.stubber.assert_no_pending_responses()
 
 
 class TestImmediatelyWriteIOGetObjectTask(TestGetObjectTask):

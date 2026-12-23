@@ -13,6 +13,7 @@
 import copy
 import logging
 import re
+import sys
 import threading
 
 from s3transfer.bandwidth import BandwidthLimiter, LeakyBucket
@@ -285,6 +286,15 @@ class TransferManager:
             executor_cls=executor_cls,
         )
 
+        # Submits the ranges that follow a download's first GetObject. That
+        # can block, so it must not run on a request thread, and request
+        # threads must never block when handing work to it.
+        self._followup_executor = BoundedExecutor(
+            max_size=sys.maxsize,
+            max_num_threads=self._config.max_submission_concurrency,
+            executor_cls=executor_cls,
+        )
+
         # There is one thread available for writing to disk. It will handle
         # downloads for all files.
         self._io_executor = BoundedExecutor(
@@ -401,7 +411,10 @@ class TransferManager:
             extra_args=extra_args,
             subscribers=subscribers,
         )
-        extra_main_kwargs = {'io_executor': self._io_executor}
+        extra_main_kwargs = {
+            'io_executor': self._io_executor,
+            'followup_executor': self._followup_executor,
+        }
         if self._bandwidth_limiter:
             extra_main_kwargs['bandwidth_limiter'] = self._bandwidth_limiter
         return self._submit_transfer(
@@ -700,6 +713,7 @@ class TransferManager:
         finally:
             # Shutdown all of the executors.
             self._submission_executor.shutdown()
+            self._followup_executor.shutdown()
             self._request_executor.shutdown()
             self._io_executor.shutdown()
 

@@ -22,8 +22,8 @@ from s3transfer.exceptions import (
     S3DownloadFailedError,
     S3ValidationError,
 )
-from s3transfer.futures import IN_MEMORY_DOWNLOAD_TAG
-from s3transfer.tasks import SubmissionTask, Task
+from s3transfer.futures import IN_MEMORY_DOWNLOAD_TAG, get_context
+from s3transfer.tasks import SubmissionTask, Task, start_as_current_context
 from s3transfer.utils import (
     S3_RETRYABLE_DOWNLOAD_ERRORS,
     CountCallbackInvoker,
@@ -325,6 +325,7 @@ class DownloadSubmissionTask(SubmissionTask):
         io_executor,
         transfer_future,
         bandwidth_limiter=None,
+        followup_executor=None,
     ):
         """
         :param client: The client associated with the transfer manager
@@ -351,6 +352,10 @@ class DownloadSubmissionTask(SubmissionTask):
         :type bandwidth_limiter: s3transfer.bandwidth.BandwidthLimiter
         :param bandwidth_limiter: The bandwidth limiter to use when
             downloading streams
+
+        :type followup_executor: s3transfer.futures.BoundedExecutor
+        :param followup_executor: The executor that submits the remaining
+            ranges once the first one has been downloaded
         """
         download_output_manager = self._get_download_output_manager_cls(
             transfer_future, osutil
@@ -369,6 +374,7 @@ class DownloadSubmissionTask(SubmissionTask):
                 download_output_manager,
                 transfer_future,
                 bandwidth_limiter,
+                followup_executor,
             )
             return
 
@@ -567,6 +573,7 @@ class DownloadSubmissionTask(SubmissionTask):
         download_output_manager,
         transfer_future,
         bandwidth_limiter,
+        followup_executor,
     ):
         call_args = transfer_future.meta.call_args
 
@@ -621,15 +628,43 @@ class DownloadSubmissionTask(SubmissionTask):
                 'io_chunksize': config.io_chunksize,
                 'bandwidth_limiter': bandwidth_limiter,
             },
-            done_callbacks=[on_done_callback],
         )
         on_done_callback.set_task(task)
 
-        self._transfer_coordinator.submit(
+        future = self._transfer_coordinator.submit(
             request_executor,
             task,
             tag=get_object_tag,
         )
+
+        # The callback submits the remaining ranges, which waits for request
+        # capacity. Run it only once the first range has released its own,
+        # and off the request thread, or the two wait on each other forever.
+        context = get_context()
+
+        def submit_followup():
+            with start_as_current_context(context):
+                if not self._transfer_coordinator.done():
+                    try:
+                        self._transfer_coordinator.submit(
+                            followup_executor,
+                            CompleteDownloadNOOPTask(
+                                self._transfer_coordinator,
+                                done_callbacks=[on_done_callback],
+                                is_final=False,
+                            ),
+                        )
+                        return
+                    except RuntimeError as e:
+                        # The manager is shutting down.
+                        self._transfer_coordinator.set_exception(e)
+                # The transfer is over, so this only submits the final task.
+                try:
+                    on_done_callback()
+                except RuntimeError:
+                    logger.debug('Interpreter is exiting.', exc_info=True)
+
+        future.add_done_callback(submit_followup)
 
 
 class GetObjectFirstChunkOnDoneCallback:

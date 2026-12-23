@@ -15,6 +15,7 @@ import glob
 import os
 import shutil
 import tempfile
+import threading
 import time
 from io import BytesIO
 
@@ -27,6 +28,7 @@ from s3transfer.exceptions import (
     S3DownloadFailedError,
     S3ValidationError,
 )
+from s3transfer.futures import NonThreadedExecutor
 from s3transfer.manager import TransferConfig, TransferManager
 from tests import (
     BaseGeneralInterfaceTest,
@@ -37,6 +39,7 @@ from tests import (
     RecordingSubscriber,
     StreamWithError,
     StubbedClientTest,
+    mock,
     skip_if_using_serial_implementation,
     skip_if_windows,
 )
@@ -726,6 +729,78 @@ class TestDownloadResponseChecksumValidationWhenRequired(StubbedClientTest):
         with open(self.filename, 'rb') as f:
             self.assertEqual(b'', f.read())
         self.assertEqual(future.meta.size, 0)
+
+    def test_more_ranges_than_in_memory_chunks_to_nonseekable(self):
+        content = b'0123456789'
+        config = TransferConfig(
+            multipart_chunksize=4, max_in_memory_download_chunks=2
+        )
+        manager = TransferManager(
+            self.client, config, executor_cls=NonThreadedExecutor
+        )
+        for start, end in ((0, 3), (4, 7), (8, 9)):
+            self.stubber.add_response(
+                'get_object',
+                service_response={
+                    'Body': BytesIO(content[start : end + 1]),
+                    'ContentRange': f'bytes {start}-{end}/{len(content)}',
+                    'ETag': self.etag,
+                },
+            )
+        stream = NonSeekableWriter(BytesIO())
+
+        def download():
+            manager.download(self.bucket, self.key, stream).result()
+
+        # A daemon thread so that a hang fails the test instead of the run.
+        thread = threading.Thread(target=download, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+
+        self.assertFalse(thread.is_alive(), 'download never finished')
+        self.assertEqual(stream._fileobj.getvalue(), content)
+
+    def test_shutdown_during_first_chunk_of_cancelled_download(self):
+        started = threading.Semaphore(0)
+        releases = [threading.Event(), threading.Event()]
+        waiting = iter(releases)
+
+        def get_object(**kwargs):
+            release = next(waiting)
+            started.release()
+            release.wait(10)
+            return {
+                'Body': BytesIO(b'0123'),
+                'ContentRange': 'bytes 0-3/10',
+                'ETag': self.etag,
+            }
+
+        manager = TransferManager(
+            self.client, TransferConfig(multipart_chunksize=4)
+        )
+        with mock.patch.object(self.client, 'get_object', get_object):
+            # shutdown() stops waiting at the first cancelled transfer, so the
+            # executors are shut down while the other one is still running.
+            futures = [
+                manager.download(self.bucket, self.key, BytesIO())
+                for _ in range(2)
+            ]
+            for _ in futures:
+                self.assertTrue(started.acquire(timeout=10))
+            for future in futures:
+                future.cancel()
+            shutdown = threading.Thread(target=manager.shutdown, daemon=True)
+            shutdown.start()
+            for release in releases:
+                release.set()
+                time.sleep(0.2)
+            shutdown.join(timeout=10)
+            self.assertFalse(shutdown.is_alive(), 'shutdown never finished')
+            for future in futures:
+                self.assertTrue(
+                    future._coordinator._done_event.wait(10),
+                    'download never finished',
+                )
 
     def test_multipart_download_schedules_remaining_chunks(self):
         # Object larger than a single chunk should trigger scheduling of

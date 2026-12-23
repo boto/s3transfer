@@ -1,0 +1,5 @@
+{
+  "type": "bugfix",
+  "category": "download",
+  "description": "Fix a download that hangs forever when response_checksum_validation is when_required and the remaining ranges outnumber the free request slots, for example an object over 80 MiB downloaded to a non-seekable stream with the default configuration."
+}

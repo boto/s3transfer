@@ -112,6 +112,27 @@ class TestCRTTransferManager(unittest.TestCase):
     def tearDown(self):
         self.files.remove_all()
 
+    def test_shutdown_can_raise_transfer_errors_after_callbacks(self):
+        first = mock.Mock()
+        first.result.side_effect = RuntimeError('transfer failed')
+        second = mock.Mock()
+        self.transfer_manager._future_coordinators.extend([first, second])
+
+        with self.assertRaisesRegex(RuntimeError, 'transfer failed'):
+            self.transfer_manager.shutdown(raise_on_error=True)
+
+        first.wait_until_on_done_callbacks_complete.assert_called_once_with()
+        second.wait_until_on_done_callbacks_complete.assert_called_once_with()
+
+    def test_shutdown_ignores_transfer_errors_by_default(self):
+        coordinator = mock.Mock()
+        coordinator.result.side_effect = RuntimeError('transfer failed')
+        self.transfer_manager._future_coordinators.append(coordinator)
+
+        self.transfer_manager.shutdown()
+
+        coordinator.wait_until_on_done_callbacks_complete.assert_called_once_with()
+
     def _assert_expected_crt_http_request(
         self,
         crt_http_request,

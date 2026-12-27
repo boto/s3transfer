@@ -443,9 +443,12 @@ class TestUploadNonSeekableInputManager(TestUploadFilenameInputManager):
         )
         parts = manager.yield_upload_part_bodies(self.future, 2)
         self.assertEqual(next(parts)[1].read(), b'my')
-        self.assertTrue(
-            manager.requires_multipart_upload(self.future, self.config)
-        )
+        # Probe within the unread prefix, then refill it from the stream.
+        for threshold in (4, 8):
+            self.config.multipart_threshold = threshold
+            self.assertTrue(
+                manager.requires_multipart_upload(self.future, self.config)
+            )
         self.assertEqual(
             b''.join(body.read() for _, body in parts), b' content'
         )

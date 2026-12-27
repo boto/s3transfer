@@ -403,6 +403,8 @@ class UploadNonSeekableInputManager(UploadInputManager):
         # against the threshold.
         fileobj = transfer_future.meta.call_args.fileobj
         threshold = config.multipart_threshold
+        if len(self._initial_data) - self._initial_data_offset >= threshold:
+            return True
         self._initial_data = self._read(fileobj, threshold, False)
         self._initial_data_offset = 0
         if len(self._initial_data) < threshold:

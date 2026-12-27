@@ -378,6 +378,7 @@ class UploadNonSeekableInputManager(UploadInputManager):
     def __init__(self, osutil, transfer_coordinator, bandwidth_limiter=None):
         super().__init__(osutil, transfer_coordinator, bandwidth_limiter)
         self._initial_data = b''
+        self._initial_data_offset = 0
 
     @classmethod
     def is_compatible(cls, upload_source):
@@ -402,7 +403,10 @@ class UploadNonSeekableInputManager(UploadInputManager):
         # against the threshold.
         fileobj = transfer_future.meta.call_args.fileobj
         threshold = config.multipart_threshold
+        if len(self._initial_data) - self._initial_data_offset >= threshold:
+            return True
         self._initial_data = self._read(fileobj, threshold, False)
+        self._initial_data_offset = 0
         if len(self._initial_data) < threshold:
             return False
         else:
@@ -414,7 +418,9 @@ class UploadNonSeekableInputManager(UploadInputManager):
         fileobj = transfer_future.meta.call_args.fileobj
 
         body = self._wrap_data(
-            self._initial_data + fileobj.read(), callbacks, close_callbacks
+            self._initial_data[self._initial_data_offset :] + fileobj.read(),
+            callbacks,
+            close_callbacks,
         )
 
         # Zero out the stored data so we don't have additional copies
@@ -465,23 +471,31 @@ class UploadNonSeekableInputManager(UploadInputManager):
 
         # If the requested number of bytes is less than the amount of
         # initial data, pull entirely from initial data.
-        if amount <= len(self._initial_data):
-            data = self._initial_data[:amount]
-            # Truncate initial data so we don't hang onto the data longer
-            # than we need.
+        start = self._initial_data_offset
+        remaining = len(self._initial_data) - start
+        if amount <= remaining:
+            end = start + amount
+            data = self._initial_data[start:end]
             if truncate:
-                self._initial_data = self._initial_data[amount:]
+                # Compact only after consuming at least half the buffer.
+                # This bounds both discarded space and total bytes copied.
+                if end * 2 >= len(self._initial_data):
+                    self._initial_data = self._initial_data[end:]
+                    self._initial_data_offset = 0
+                else:
+                    self._initial_data_offset = end
             return data
 
         # At this point there is some initial data left, but not enough to
         # satisfy the number of bytes requested. Pull out the remaining
         # initial data and read the rest from the fileobj.
-        amount_to_read = amount - len(self._initial_data)
-        data = self._initial_data + fileobj.read(amount_to_read)
+        amount_to_read = amount - remaining
+        data = self._initial_data[start:] + fileobj.read(amount_to_read)
 
         # Zero out initial data so we don't hang onto the data any more.
         if truncate:
             self._initial_data = b''
+            self._initial_data_offset = 0
         return data
 
     def _wrap_data(self, data, callbacks, close_callbacks):

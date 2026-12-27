@@ -435,6 +435,47 @@ class TestUploadNonSeekableInputManager(TestUploadFilenameInputManager):
         self.config.multipart_threshold = 4
         self.assert_multipart_parts()
 
+    def test_recheck_after_consuming_part_of_initial_data(self):
+        self.config.multipart_threshold = 8
+        manager = self.upload_input_manager
+        self.assertTrue(
+            manager.requires_multipart_upload(self.future, self.config)
+        )
+        parts = manager.yield_upload_part_bodies(self.future, 2)
+        self.assertEqual(next(parts)[1].read(), b'my')
+        # Probe within the unread prefix, then refill it from the stream.
+        for threshold in (4, 8):
+            self.config.multipart_threshold = threshold
+            self.assertTrue(
+                manager.requires_multipart_upload(self.future, self.config)
+            )
+        self.assertEqual(
+            b''.join(body.read() for _, body in parts), b' content'
+        )
+
+    def test_put_object_body_after_consuming_part_of_initial_data(self):
+        self.config.multipart_threshold = 8
+        manager = self.upload_input_manager
+        self.assertTrue(
+            manager.requires_multipart_upload(self.future, self.config)
+        )
+        parts = manager.yield_upload_part_bodies(self.future, 2)
+        self.assertEqual(next(parts)[1].read(), b'my')
+        body = manager.get_put_object_body(self.future)
+        self.assertEqual(body.read(), b' content')
+
+    def test_multiple_parts_and_partial_part_from_initial_data(self):
+        self.config.multipart_threshold = 9
+        manager = self.upload_input_manager
+        self.assertTrue(
+            manager.requires_multipart_upload(self.future, self.config)
+        )
+        parts = list(manager.yield_upload_part_bodies(self.future, 2))
+        self.assertEqual(
+            [(number, body.read()) for number, body in parts],
+            [(1, b'my'), (2, b' c'), (3, b'on'), (4, b'te'), (5, b'nt')],
+        )
+
     def test_initial_data_parts_threshold_greater(self):
         # threshold > size
         self.config.multipart_chunksize = 4

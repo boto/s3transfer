@@ -21,6 +21,14 @@ class BaseSubscriber:
 
     It is recommended that all subscriber implementations subclass and then
     override the subscription methods (i.e. on_{subscribe_type}() methods).
+
+    Callbacks receive their arguments by keyword. If you need the transfer
+    future, name the parameter ``future``. To ignore it, let ``**kwargs``
+    collect it instead of renaming it to ``_``. For example::
+
+        class ProgressSubscriber(BaseSubscriber):
+            def on_progress(self, bytes_transferred, **kwargs):
+                print(bytes_transferred)
     """
 
     VALID_SUBSCRIBER_TYPES = ['queued', 'progress', 'done']

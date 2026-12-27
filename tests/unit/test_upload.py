@@ -435,6 +435,18 @@ class TestUploadNonSeekableInputManager(TestUploadFilenameInputManager):
         self.config.multipart_threshold = 4
         self.assert_multipart_parts()
 
+    def test_multiple_parts_and_partial_part_from_initial_data(self):
+        self.config.multipart_threshold = 9
+        manager = self.upload_input_manager
+        self.assertTrue(
+            manager.requires_multipart_upload(self.future, self.config)
+        )
+        parts = list(manager.yield_upload_part_bodies(self.future, 2))
+        self.assertEqual(
+            [(number, body.read()) for number, body in parts],
+            [(1, b'my'), (2, b' c'), (3, b'on'), (4, b'te'), (5, b'nt')],
+        )
+
     def test_initial_data_parts_threshold_greater(self):
         # threshold > size
         self.config.multipart_chunksize = 4

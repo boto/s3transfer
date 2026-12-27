@@ -404,6 +404,7 @@ class UploadNonSeekableInputManager(UploadInputManager):
         fileobj = transfer_future.meta.call_args.fileobj
         threshold = config.multipart_threshold
         self._initial_data = self._read(fileobj, threshold, False)
+        self._initial_data_offset = 0
         if len(self._initial_data) < threshold:
             return False
         else:
@@ -415,7 +416,9 @@ class UploadNonSeekableInputManager(UploadInputManager):
         fileobj = transfer_future.meta.call_args.fileobj
 
         body = self._wrap_data(
-            self._initial_data + fileobj.read(), callbacks, close_callbacks
+            self._initial_data[self._initial_data_offset :] + fileobj.read(),
+            callbacks,
+            close_callbacks,
         )
 
         # Zero out the stored data so we don't have additional copies

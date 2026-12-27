@@ -204,6 +204,7 @@ class TransferManager:
     ALLOWED_UPLOAD_ARGS = (
         _ALLOWED_SHARED_ARGS
         + [
+            'BucketKeyEnabled',
             'ChecksumType',
             'MpuObjectSize',
         ]

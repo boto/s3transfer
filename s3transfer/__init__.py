@@ -689,6 +689,7 @@ class S3Transfer:
 
     ALLOWED_UPLOAD_ARGS = [
         'ACL',
+        'BucketKeyEnabled',
         'CacheControl',
         'ContentDisposition',
         'ContentEncoding',

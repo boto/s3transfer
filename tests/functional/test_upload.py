@@ -189,6 +189,16 @@ class TestNonMultipartUpload(BaseUploadTest):
         self.assert_expected_client_calls_were_correct()
         self.assert_put_object_body_was_correct()
 
+    def test_upload_with_bucket_key_enabled(self):
+        extra_args = {'BucketKeyEnabled': False}
+        self.add_put_object_response_with_default_expected_params(
+            extra_expected_params=extra_args
+        )
+        self.manager.upload(
+            self.filename, self.bucket, self.key, extra_args
+        ).result()
+        self.assert_expected_client_calls_were_correct()
+
     def test_upload_with_default_checksum_when_supported(self):
         # Reset client to configure `request_checksum_calculation` to "when_supported".
         self.reset_stubber_with_new_client(
@@ -669,6 +679,18 @@ class TestMultipartUpload(BaseUploadTest):
             self.filename, self.bucket, self.key, self.extra_args
         )
         future.result()
+        self.assert_expected_client_calls_were_correct()
+
+    def test_multipart_upload_with_bucket_key_enabled(self):
+        extra_args = {'BucketKeyEnabled': True}
+        self.add_create_multipart_response_with_default_expected_params(
+            extra_expected_params=extra_args
+        )
+        self.add_upload_part_responses_with_default_expected_params()
+        self.add_complete_multipart_response_with_default_expected_params()
+        self.manager.upload(
+            self.filename, self.bucket, self.key, extra_args
+        ).result()
         self.assert_expected_client_calls_were_correct()
 
     def test_multipart_upload_passes_checksums(self):

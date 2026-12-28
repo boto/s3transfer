@@ -522,9 +522,10 @@ class CRTTransferManager:
         """Wait for transfers and their completion callbacks.
 
         :param cancel: Cancel pending transfers before waiting.
-        :param raise_on_error: Raise the first transfer error encountered
-            after waiting for all completion callbacks. By default, errors
-            are available through each transfer future's result() method.
+        :param raise_on_error: After waiting for all completion callbacks,
+            raise the first transfer error in submission order. By default,
+            errors are available through each transfer future's result()
+            method.
         """
         self._shutdown(cancel, raise_on_error=raise_on_error)
 

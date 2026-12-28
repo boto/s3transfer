@@ -124,6 +124,22 @@ class TestCRTTransferManager(unittest.TestCase):
         first.wait_until_on_done_callbacks_complete.assert_called_once_with()
         second.wait_until_on_done_callbacks_complete.assert_called_once_with()
 
+    def test_shutdown_raises_first_error_in_submission_order(self):
+        make_request = self.s3_crt_client.make_request
+        make_request.side_effect = None
+        make_request.return_value = self.s3_request
+        self.transfer_manager.upload(self.filename, self.bucket, 'first')
+        self.transfer_manager.upload(self.filename, self.bucket, 'second')
+        first, second = make_request.call_args_list
+        first_error = RuntimeError('first transfer failed')
+        second.kwargs['on_done'](error=RuntimeError('second transfer failed'))
+        first.kwargs['on_done'](error=first_error)
+
+        with self.assertRaises(RuntimeError) as caught:
+            self.transfer_manager.shutdown(raise_on_error=True)
+
+        self.assertIs(caught.exception, first_error)
+
     def test_shutdown_ignores_transfer_errors_by_default(self):
         coordinator = mock.Mock()
         coordinator.result.side_effect = RuntimeError('transfer failed')

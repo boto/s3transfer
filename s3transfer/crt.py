@@ -518,8 +518,16 @@ class CRTTransferManager:
         )
         return self._submit_transfer("delete_object", callargs)
 
-    def shutdown(self, cancel=False):
-        self._shutdown(cancel)
+    def shutdown(self, cancel=False, *, raise_on_error=False):
+        """Wait for transfers and their completion callbacks.
+
+        :param cancel: Cancel pending transfers before waiting.
+        :param raise_on_error: After waiting for all completion callbacks,
+            raise the first transfer error in submission order. By default,
+            errors are available through each transfer future's result()
+            method.
+        """
+        self._shutdown(cancel, raise_on_error=raise_on_error)
 
     def _validate_if_bucket_supported(self, bucket):
         # s3 high level operations don't support some resources
@@ -566,7 +574,7 @@ class CRTTransferManager:
         for coordinator in self._future_coordinators:
             coordinator.wait_until_on_done_callbacks_complete()
 
-    def _shutdown(self, cancel=False):
+    def _shutdown(self, cancel=False, *, raise_on_error=False):
         if cancel:
             self._cancel_transfers()
         try:
@@ -575,7 +583,8 @@ class CRTTransferManager:
         except KeyboardInterrupt:
             self._cancel_transfers()
         except Exception:
-            pass
+            if raise_on_error:
+                raise
         finally:
             self._wait_transfers_done()
 

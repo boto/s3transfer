@@ -112,6 +112,43 @@ class TestCRTTransferManager(unittest.TestCase):
     def tearDown(self):
         self.files.remove_all()
 
+    def test_shutdown_can_raise_transfer_errors_after_callbacks(self):
+        first = mock.Mock()
+        first.result.side_effect = RuntimeError('transfer failed')
+        second = mock.Mock()
+        self.transfer_manager._future_coordinators.extend([first, second])
+
+        with self.assertRaisesRegex(RuntimeError, 'transfer failed'):
+            self.transfer_manager.shutdown(raise_on_error=True)
+
+        first.wait_until_on_done_callbacks_complete.assert_called_once_with()
+        second.wait_until_on_done_callbacks_complete.assert_called_once_with()
+
+    def test_shutdown_raises_first_error_in_submission_order(self):
+        make_request = self.s3_crt_client.make_request
+        make_request.side_effect = None
+        make_request.return_value = self.s3_request
+        self.transfer_manager.upload(self.filename, self.bucket, 'first')
+        self.transfer_manager.upload(self.filename, self.bucket, 'second')
+        first, second = make_request.call_args_list
+        first_error = RuntimeError('first transfer failed')
+        second.kwargs['on_done'](error=RuntimeError('second transfer failed'))
+        first.kwargs['on_done'](error=first_error)
+
+        with self.assertRaises(RuntimeError) as caught:
+            self.transfer_manager.shutdown(raise_on_error=True)
+
+        self.assertIs(caught.exception, first_error)
+
+    def test_shutdown_ignores_transfer_errors_by_default(self):
+        coordinator = mock.Mock()
+        coordinator.result.side_effect = RuntimeError('transfer failed')
+        self.transfer_manager._future_coordinators.append(coordinator)
+
+        self.transfer_manager.shutdown()
+
+        coordinator.wait_until_on_done_callbacks_complete.assert_called_once_with()
+
     def _assert_expected_crt_http_request(
         self,
         crt_http_request,

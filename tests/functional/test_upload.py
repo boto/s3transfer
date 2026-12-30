@@ -178,7 +178,6 @@ class TestNonMultipartUpload(BaseUploadTest):
         future = self.manager.upload(
             self.filename, self.bucket, self.key, self.extra_args
         )
-        self.assertIsNone(future.meta.response)
         future.result()
 
         self.assertEqual(

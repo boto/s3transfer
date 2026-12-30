@@ -601,6 +601,27 @@ class TestCRTTransferManager(unittest.TestCase):
             },
         )
 
+    def test_download_records_response_with_invalid_expires(self):
+        self.response_headers = [('ETag', '"myetag"'), ('Expires', 'never')]
+        future = self.transfer_manager.download(
+            self.bucket, self.key, self.filename, {}, [self.record_subscriber]
+        )
+        future.result()
+
+        self.assertEqual(
+            future.meta.response,
+            {'ETag': '"myetag"', 'ExpiresString': 'never', 'Metadata': {}},
+        )
+
+    def test_download_succeeds_when_response_headers_are_invalid(self):
+        self.response_headers = [('Content-Length', 'invalid')]
+        future = self.transfer_manager.download(
+            self.bucket, self.key, self.filename, {}, [self.record_subscriber]
+        )
+        future.result()
+
+        self.assertIsNone(future.meta.response)
+
     def test_download_does_not_record_error_response_headers(self):
         self.response_status_code = 404
         self.response_headers = [('x-amz-request-id', 'myrequestid')]
@@ -646,29 +667,24 @@ class TestCRTTransferManager(unittest.TestCase):
         self.assertEqual(seen_by_subscriber, [None])
         self.assertIsNone(future.meta.response)
 
-    def test_response_is_none_when_result_raises_before_on_done(self):
-        # The CRT future resolves before the on_done callbacks run.
-        error = awscrt.exceptions.AwsCrtError(
-            code=0, name='AWS_ERROR_S3_RESPONSE_CHECKSUM_MISMATCH', message=''
+    def test_download_response_is_none_when_rename_fails(self):
+        self.response_headers = [('ETag', '"myetag"')]
+        self.transfer_manager._osutil.rename_file = mock.Mock(
+            side_effect=OSError('rename failed')
         )
-        self.s3_request.finished_future.result.side_effect = error
+        seen_by_subscriber = []
 
-        def make_request(**kwargs):
-            kwargs['on_headers'](
-                status_code=200, headers=[('ETag', '"myetag"')]
-            )
-            return self.s3_request
+        class ResponseSubscriber(BaseSubscriber):
+            def on_done(self, future, **kwargs):
+                seen_by_subscriber.append(future.meta.response)
 
-        self.s3_crt_client.make_request.side_effect = make_request
         future = self.transfer_manager.download(
-            self.bucket, self.key, self.filename, {}, [self.record_subscriber]
+            self.bucket, self.key, self.filename, {}, [ResponseSubscriber()]
         )
-        self.assertEqual(
-            future.meta.response, {'ETag': '"myetag"', 'Metadata': {}}
-        )
-        with self.assertRaises(awscrt.exceptions.AwsCrtError):
+        with self.assertRaises(OSError):
             future.result()
 
+        self.assertEqual(seen_by_subscriber, [None])
         self.assertIsNone(future.meta.response)
 
     def test_download_to_seekable_stream(self):
@@ -1298,6 +1314,25 @@ class TestCRTTransferManagerRegionRedirect(unittest.TestCase):
         self.assertEqual(
             sorted(os.listdir(self.files.rootdir)), ['downloaded', 'myfile']
         )
+
+    def test_redirect_records_response_of_retry(self):
+        error = self._create_redirect_error(self.redirected_region)
+
+        def redirect(**kwargs):
+            kwargs['on_headers'](status_code=301, headers=error.headers)
+            return self._fail(error)(**kwargs)
+
+        def succeed(**kwargs):
+            kwargs['on_headers'](
+                status_code=200, headers=[('ETag', '"myetag"')]
+            )
+            return self._succeed(**kwargs)
+
+        transfer_manager = self._create_transfer_manager(redirect, succeed)
+        future = self._upload(transfer_manager)
+
+        self.assertEqual(self.crt_client.make_request.call_count, 2)
+        self.assertEqual(future.meta.response, {'ETag': '"myetag"'})
 
     def test_delete_redirects(self):
         transfer_manager = self._create_transfer_manager(

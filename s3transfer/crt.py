@@ -767,14 +767,7 @@ class CRTTransferFuture(BaseTransferFuture):
         return self._coordinator.done()
 
     def result(self, timeout=None):
-        try:
-            self._coordinator.result(timeout)
-        except BaseException:
-            # The CRT future can resolve before the on_done callbacks run,
-            # so clear the response here too for failed transfers.
-            if self._coordinator.done():
-                self._meta._set_response(None)
-            raise
+        self._coordinator.result(timeout)
 
     def cancel(self):
         self._coordinator.cancel()
@@ -1046,13 +1039,26 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
     ):
         operation_name = ''.join(x.title() for x in transfer_type.split('_'))
         service_model = self._client.meta.service_model
-        shape = service_model.operation_model(operation_name).output_shape
+        operation_model = service_model.operation_model(operation_name)
         response_dict = {
             'headers': botocore.awsrequest.HeadersDict(headers),
             'status_code': status_code,
             'body': b'',
         }
-        return self._client._response_parser.parse(response_dict, shape=shape)
+        # Botocore's handlers for this event deal with headers the parser
+        # rejects, such as an Expires value that isn't a timestamp.
+        customized_response_dict = {}
+        self._client.meta.events.emit(
+            f'before-parse.s3.{operation_name}',
+            operation_model=operation_model,
+            response_dict=response_dict,
+            customized_response_dict=customized_response_dict,
+        )
+        response = self._client._response_parser.parse(
+            response_dict, shape=operation_model.output_shape
+        )
+        response.update(customized_response_dict)
+        return response
 
     def _remove_checksum_context(self, params, **kwargs):
         request_context = params.get("context", {})
@@ -1764,6 +1770,11 @@ class S3ClientArgsCreator:
         # automatically add trailing checksums to its uploads.
         call_args.extra_args["ContentMD5"] = "override-to-be-removed"
 
+        recorder = _ResponseRecorder(
+            future.meta, coordinator, self._request_serializer, request_type
+        )
+        on_done_before_calls.append(recorder.on_done)
+
         try:
             make_request_args = self._default_get_make_request_args(
                 request_type=request_type,
@@ -1780,9 +1791,7 @@ class S3ClientArgsCreator:
                 )
         make_request_args['send_filepath'] = send_filepath
         make_request_args['checksum_config'] = checksum_config
-        self._record_response(
-            request_type, future, make_request_args, on_done_before_calls
-        )
+        make_request_args['on_headers'] = recorder.on_headers
         if self._config is not None:
             make_request_args.update(
                 self._get_crt_transfer_config_options(request_type)
@@ -1823,6 +1832,12 @@ class S3ClientArgsCreator:
         else:
             on_body = OnBodyFileObjWriter(call_args.fileobj)
 
+        # Added after the rename so that a failed rename clears the response.
+        recorder = _ResponseRecorder(
+            future.meta, coordinator, self._request_serializer, request_type
+        )
+        on_done_before_calls.append(recorder.on_done)
+
         make_request_args = self._default_get_make_request_args(
             request_type=request_type,
             call_args=call_args,
@@ -1834,25 +1849,12 @@ class S3ClientArgsCreator:
         make_request_args['recv_filepath'] = recv_filepath
         make_request_args['on_body'] = on_body
         make_request_args['checksum_config'] = checksum_config
-        self._record_response(
-            request_type, future, make_request_args, on_done_before_calls
-        )
+        make_request_args['on_headers'] = recorder.on_headers
         if self._config is not None:
             make_request_args.update(
                 self._get_crt_transfer_config_options(request_type)
             )
         return make_request_args
-
-    def _record_response(
-        self, request_type, future, make_request_args, on_done_before_calls
-    ):
-        recorder = _ResponseRecorder(
-            future.meta, self._request_serializer, request_type
-        )
-        make_request_args['on_headers'] = recorder.on_headers
-        # The on_done callbacks share this list, so the recorder still runs
-        # before the subscribers' on_done callbacks.
-        on_done_before_calls.append(recorder.on_done)
 
     def _default_get_make_request_args(
         self,
@@ -1940,8 +1942,11 @@ class RenameTempFileHandler:
 class _ResponseRecorder:
     """Records the response headers describing the object on the meta"""
 
-    def __init__(self, transfer_meta, request_serializer, transfer_type):
+    def __init__(
+        self, transfer_meta, coordinator, request_serializer, transfer_type
+    ):
         self._transfer_meta = transfer_meta
+        self._coordinator = coordinator
         self._request_serializer = request_serializer
         self._transfer_type = transfer_type
 
@@ -1950,13 +1955,20 @@ class _ResponseRecorder:
         # describe the object.
         if not 200 <= status_code < 300:
             return
-        response = self._request_serializer.translate_crt_response_headers(
-            self._transfer_type, status_code, headers
-        )
+        try:
+            response = self._request_serializer.translate_crt_response_headers(
+                self._transfer_type, status_code, headers
+            )
+        except Exception as e:
+            # CRT fails the request if this callback raises, but the transfer
+            # doesn't depend on the response.
+            logger.debug('Unable to translate response headers.', exc_info=e)
+            return
         self._transfer_meta._set_response(response)
 
     def on_done(self, **kwargs):
-        if kwargs.get('error'):
+        # The coordinator holds the error if renaming the download failed.
+        if kwargs.get('error') or self._coordinator._exception:
             self._transfer_meta._set_response(None)
 
 

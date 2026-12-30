@@ -50,7 +50,11 @@ from botocore.utils import (
 from s3transfer.compat import seekable
 from s3transfer.constants import FULL_OBJECT_CHECKSUM_ARGS, MB
 from s3transfer.exceptions import TransferNotDoneError
-from s3transfer.futures import BaseTransferFuture, BaseTransferMeta
+from s3transfer.futures import (
+    BaseTransferFuture,
+    BaseTransferMeta,
+    _filter_response,
+)
 from s3transfer.manager import TransferManager
 from s3transfer.utils import (
     CallArgs,
@@ -707,6 +711,7 @@ class CRTTransferMeta(BaseTransferMeta):
         self._transfer_id = transfer_id
         self._call_args = call_args
         self._user_context = {}
+        self._response = None
 
     @property
     def call_args(self):
@@ -719,6 +724,24 @@ class CRTTransferMeta(BaseTransferMeta):
     @property
     def user_context(self):
         return self._user_context
+
+    @property
+    def response(self):
+        """The S3 response describing the stored object
+
+        Parsed from the response headers the CRT S3 client reports for the
+        whole object: the GetObject headers for downloads, and the PutObject
+        or CompleteMultipartUpload headers for uploads. ``None`` until the
+        headers are received, and ``None`` if the transfer fails.
+        """
+        return self._response
+
+    def _set_response(self, response):
+        """A method to record the S3 response describing the object
+
+        Passing ``None`` clears any previously recorded response.
+        """
+        self._response = _filter_response(response)
 
 
 class CRTTransferFuture(BaseTransferFuture):
@@ -814,6 +837,26 @@ class BaseCRTRequestSerializer:
 
     def get_configured_region(self):
         """Return the region requests are serialized for by default."""
+        return None
+
+    def translate_crt_response_headers(
+        self, transfer_type, status_code, headers
+    ):
+        """Translate CRT response headers into an S3 response dictionary
+
+        :type transfer_type: string
+        :param transfer_type: the type of transfer made,
+            e.g 'put_object', 'get_object'
+
+        :type status_code: int
+        :param status_code: The HTTP status code of the response
+
+        :type headers: list
+        :param headers: The response headers as (name, value) pairs
+
+        :rtype: dict or None
+        :returns: The parsed response, or None if it cannot be translated.
+        """
         return None
 
 
@@ -990,6 +1033,32 @@ class BotocoreCRTRequestSerializer(BaseCRTRequestSerializer):
         error_code = parsed_response.get("Error", {}).get("Code")
         error_class = self._client.exceptions.from_code(error_code)
         return error_class(parsed_response, operation_name=operation_name)
+
+    def translate_crt_response_headers(
+        self, transfer_type, status_code, headers
+    ):
+        operation_name = ''.join(x.title() for x in transfer_type.split('_'))
+        service_model = self._client.meta.service_model
+        operation_model = service_model.operation_model(operation_name)
+        response_dict = {
+            'headers': botocore.awsrequest.HeadersDict(headers),
+            'status_code': status_code,
+            'body': b'',
+        }
+        # Botocore's handlers for this event deal with headers the parser
+        # rejects, such as an Expires value that isn't a timestamp.
+        customized_response_dict = {}
+        self._client.meta.events.emit(
+            f'before-parse.s3.{operation_name}',
+            operation_model=operation_model,
+            response_dict=response_dict,
+            customized_response_dict=customized_response_dict,
+        )
+        response = self._client._response_parser.parse(
+            response_dict, shape=operation_model.output_shape
+        )
+        response.update(customized_response_dict)
+        return response
 
     def _remove_checksum_context(self, params, **kwargs):
         request_context = params.get("context", {})
@@ -1701,6 +1770,11 @@ class S3ClientArgsCreator:
         # automatically add trailing checksums to its uploads.
         call_args.extra_args["ContentMD5"] = "override-to-be-removed"
 
+        recorder = _ResponseRecorder(
+            future.meta, coordinator, self._request_serializer, request_type
+        )
+        on_done_before_calls.append(recorder.on_done)
+
         try:
             make_request_args = self._default_get_make_request_args(
                 request_type=request_type,
@@ -1717,6 +1791,7 @@ class S3ClientArgsCreator:
                 )
         make_request_args['send_filepath'] = send_filepath
         make_request_args['checksum_config'] = checksum_config
+        make_request_args['on_headers'] = recorder.on_headers
         if self._config is not None:
             make_request_args.update(
                 self._get_crt_transfer_config_options(request_type)
@@ -1757,6 +1832,12 @@ class S3ClientArgsCreator:
         else:
             on_body = OnBodyFileObjWriter(call_args.fileobj)
 
+        # Added after the rename so that a failed rename clears the response.
+        recorder = _ResponseRecorder(
+            future.meta, coordinator, self._request_serializer, request_type
+        )
+        on_done_before_calls.append(recorder.on_done)
+
         make_request_args = self._default_get_make_request_args(
             request_type=request_type,
             call_args=call_args,
@@ -1768,6 +1849,7 @@ class S3ClientArgsCreator:
         make_request_args['recv_filepath'] = recv_filepath
         make_request_args['on_body'] = on_body
         make_request_args['checksum_config'] = checksum_config
+        make_request_args['on_headers'] = recorder.on_headers
         if self._config is not None:
             make_request_args.update(
                 self._get_crt_transfer_config_options(request_type)
@@ -1855,6 +1937,39 @@ class RenameTempFileHandler:
                 # must override that result. Otherwise the download reports
                 # success without writing the file.
                 self._coordinator.set_exception(e, override=True)
+
+
+class _ResponseRecorder:
+    """Records the response headers describing the object on the meta"""
+
+    def __init__(
+        self, transfer_meta, coordinator, request_serializer, transfer_type
+    ):
+        self._transfer_meta = transfer_meta
+        self._coordinator = coordinator
+        self._request_serializer = request_serializer
+        self._transfer_type = transfer_type
+
+    def on_headers(self, status_code, headers, **kwargs):
+        # Headers are also reported for error responses, which do not
+        # describe the object.
+        if not 200 <= status_code < 300:
+            return
+        try:
+            response = self._request_serializer.translate_crt_response_headers(
+                self._transfer_type, status_code, headers
+            )
+        except Exception as e:
+            # CRT fails the request if this callback raises, but the transfer
+            # doesn't depend on the response.
+            logger.debug('Unable to translate response headers.', exc_info=e)
+            return
+        self._transfer_meta._set_response(response)
+
+    def on_done(self, **kwargs):
+        # The coordinator holds the error if renaming the download failed.
+        if kwargs.get('error') or self._coordinator._exception:
+            self._transfer_meta._set_response(None)
 
 
 class AfterDoneHandler:
